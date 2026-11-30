@@ -24,6 +24,10 @@ class Channel
         bool                _inviteOnly;
         bool                _topicRestricted;
         std::size_t         _userLimit;
+        // Non-owning creator pointer; only safe channels have a creator.
+        Client              *_creator;
+        // Remains true after the creator leaves: creator status cannot be reassigned.
+        bool                _creatorAssigned;
         // Channels must not be copied: Server manages their identity and lifetime.
         Channel(const Channel &other);
         Channel &operator=(const Channel &other);
@@ -48,8 +52,8 @@ class Channel
         // Read-only view of members; pointers are owned by Server.
         const std::set<Client *>    &getMembers() const;
 
-        // Operators must be members. Add/remove return true only when
-        // operator status changes.
+        // Operators must be members; '+' channels cannot have operators.
+        // Add/remove return true only when operator status changes.
         bool                addOperator(Client &client);
         bool                removeOperator(Client &client);
         bool                isOperator(Client &client) const;
@@ -77,6 +81,12 @@ class Channel
 
         // Queues a line without CRLF to every member except the sender.
         void                sendToOtherMembers(Server &server, const Client &sender, const std::string &line) const;
+
+        // Assigns the first and only member as creator of a new safe channel.
+        // Also makes that member an operator. Returns false if assignment is invalid.
+        bool                setCreator(Client &client);
+        // Returns whether client currently has creator status.
+        bool                isCreator(const Client &client) const;
 };
 
 #endif
