@@ -7,6 +7,7 @@
 # include <poll.h>
 
 class Client;
+class Channel;
 
 // Max IRC message length, "\r\n" included (RFC 2812, section 2.3).
 static const size_t	MAX_LINE_LEN = 512;
@@ -23,6 +24,9 @@ class Server
 		std::vector<pollfd>		_pollFds;
 		// Every connected client, by socket fd. The Server owns them.
 		std::map<int, Client *>	_clients;
+
+		// Server owns the channels stored here.
+		std::map<std::string, Channel *> _channels;
 
 		// The server owns _listenFd: a copy would close the same fd twice.
 		// Declared private and never implemented to forbid copying (C++98).
@@ -60,7 +64,16 @@ class Server
 
 		// Used for nickname collision checks and message recipient lookup.
 		// Returns NULL if not found; the caller must exclude itself when needed.
-		Client *findClientByNick(const std::string &nick) const;
+		Client				*findClientByNick(const std::string &nick) const;
+
+		// Finds a channel by name using ASCII case-insensitive comparison.
+		Channel				*findChannelByName(const std::string &name) const;
+		// Creates a channel; returns NULL if the name is already in use.
+		// The caller must validate the name.
+		Channel				*createChannel(const std::string &name);
+		// Deletes an empty channel; returns false if missing or not empty.
+		// Any pointers to a deleted channel become invalid.
+		bool				removeEmptyChannel(const std::string &name);
 };
 
 #endif
