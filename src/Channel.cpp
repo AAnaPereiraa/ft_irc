@@ -2,7 +2,7 @@
 #include "Server.hpp"
 
 Channel::Channel(const std::string &name)
-    : _name(name), _inviteOnly(false), _topicRestricted(false)
+    : _name(name), _inviteOnly(false), _topicRestricted(false), _userLimit(0)
 {}
 
 const std::string &Channel::getName() const
@@ -112,4 +112,24 @@ void Channel::setKey(const std::string &key)
 const std::string &Channel::getKey() const
 {
     return (_key);
+}
+
+void Channel::setUserLimit(std::size_t limit)
+{
+    _userLimit = limit;
+}
+
+std::size_t Channel::getUserLimit() const
+{
+    return (_userLimit);
+}
+
+bool Channel::isFull() const
+{
+    return (_userLimit != 0 && _members.size() >= _userLimit);
+}
+
+const std::set<Client *> &Channel::getMembers() const
+{
+    return (_members);
 }
