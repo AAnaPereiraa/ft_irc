@@ -350,3 +350,160 @@ bool ChannelHandler::addJoinMember(Channel &channel, Client &client, bool create
 
     return (true);
 }
+
+bool ChannelHandler::handleJoin(Server &server, Client &client, const Command &command, const std::string &serverName)
+{
+    // Only registered clients can join channels.
+    if (!client.isRegistered())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "451", "", "You have not registered"));
+        return (false);
+    }
+
+    if (!hasChannelParameter(server, client, command, serverName))
+        return (false);
+
+    const std::vector<std::string> &params = command.getParams();
+
+    // JOIN 0 makes the client leave all channels.
+    if (params[0] == "0")
+    {
+        partAll(server, client);
+        return (true);
+    }
+
+    // Split the channel list and its optional keys.
+    const std::vector<std::string> targets = splitCommaSeparated(params[0]);
+    std::vector<std::string> keys;
+
+    if (params.size() > 1)
+        keys = splitCommaSeparated(params[1]);
+
+    bool joined = false;
+
+    // Process each requested channel independently.
+    for (std::size_t i = 0; i < targets.size(); ++i)
+    {
+        const std::string &target = targets[i];
+
+        // Reject invalid channel names safely.
+        if (!isValidJoinTarget(target))
+        {
+            std::string replyTarget = target;
+            bool safeReplyTarget = !replyTarget.empty() && replyTarget.size() <= 50;
+
+            if (safeReplyTarget && replyTarget[0] == ':')
+                safeReplyTarget = false;
+
+            for (std::size_t j = 0; safeReplyTarget && j < replyTarget.size(); ++j)
+            {
+                unsigned char c = static_cast<unsigned char>(replyTarget[j]);
+
+                if (c <= 32 || c == 127)
+                    safeReplyTarget = false;
+            }
+
+            if (!safeReplyTarget)
+                replyTarget = "*";
+
+            server.sendToClient(client, Reply::numeric(serverName, client, "476", replyTarget, "Bad Channel Mask"));
+            continue;
+        }
+
+        // Find or create the requested channel.
+        Channel *channel = NULL;
+        bool created = false;
+        bool safeAlias = target.size() >= 2 && target[0] == '!' && target[1] == '!';
+
+        if (safeAlias)
+        {
+            const std::string shortName = target.substr(2);
+            bool ambiguous = false;
+
+            channel = server.findSafeChannelByShortName(shortName, ambiguous);
+
+            if (channel == NULL && !ambiguous)
+            {
+                channel = createSafeChannel(server, shortName);
+                created = channel != NULL;
+            }
+        }
+        else
+        {
+            channel = server.findChannelByName(target);
+
+            if (channel == NULL && target[0] != '!')
+            {
+                channel = server.createChannel(target);
+                created = channel != NULL;
+            }
+        }
+
+        if (channel == NULL)
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "403", target, "No such channel"));
+            continue;
+        }
+
+        // Skip members who have already joined and check access.
+        if (channel->hasMember(client))
+            continue;
+
+        const std::string key = i < keys.size() ? keys[i] : std::string();
+
+        if (!canJoin(server, client, *channel, key, serverName))
+        {
+            if (created)
+                server.removeEmptyChannel(channel->getName());
+            continue;
+        }
+
+        // Add the member and clean up a new channel if it fails.
+        const std::string channelName = channel->getName();
+        bool added = false;
+
+        try
+        {
+            added = addJoinMember(*channel, client, created);
+        }
+        catch (const std::bad_alloc &)
+        {
+            if (created)
+                server.removeEmptyChannel(channelName);
+            throw;
+        }
+        catch (const std::logic_error &)
+        {
+            if (created)
+                server.removeEmptyChannel(channelName);
+            throw;
+        }
+
+        if (!added)
+        {
+            if (created)
+                server.removeEmptyChannel(channelName);
+            continue;
+        }
+
+        // Finish the join and send the channel state.
+        if (channel->isInvited(client))
+            channel->removeInvitation(client);
+
+        const std::string joinLine = buildJoinLine(client, *channel);
+
+        server.sendToClient(client, joinLine);
+        channel->sendToOtherMembers(server, client, joinLine);
+
+        if (!channel->getTopic().empty())
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "332", channelName, channel->getTopic()));
+        }
+
+        sendNames(server, client, *channel, serverName);
+        joined = true;
+    }
+
+    // Report whether the client joined any channel.
+    return (joined);
+}

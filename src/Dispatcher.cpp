@@ -4,6 +4,7 @@
 #include "Client.hpp"
 #include "Server.hpp"
 #include "Reply.hpp"
+#include "ChannelHandler.hpp"
 
 typedef bool (*CommandHandler)(Server &, Client &, const Command &, const std::string &);
 
@@ -21,8 +22,8 @@ static const CommandEntry commands[] = {
     {"PONG", 0},
     {"QUIT", 0},
     {"NOTICE", 0},
-    {"JOIN", 0},
-    {"PART", 0},
+    {"JOIN", ChannelHandler::handleJoin},
+    {"PART", ChannelHandler::handlePart},
     {"PRIVMSG", 0},
     {"KICK", 0},
     {"INVITE", 0},
