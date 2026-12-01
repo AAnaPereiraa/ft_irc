@@ -918,3 +918,88 @@ bool ChannelHandler::handleInvite(Server &server, Client &client, const Command 
     server.sendToClient(client, invitingReply);
     return (true);
 }
+
+// Handles TOPIC queries and updates for a channel.
+bool ChannelHandler::handleTopic(Server &server, Client &client, const Command &command, const std::string &serverName)
+{
+    if (!client.isRegistered())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "451", "", "You have not registered"));
+        return (false);
+    }
+
+    const std::vector<std::string> &params = command.getParams();
+
+    if (params.empty() || params[0].empty())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "TOPIC", "Not enough parameters"));
+        return (false);
+    }
+
+    if (params.size() > 2)
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "TOPIC", "Too many parameters"));
+        return (false);
+    }
+
+    const std::string &channelName = params[0];
+    const bool validChannelTarget = isValidJoinTarget(channelName);
+    Channel *channel = validChannelTarget ? server.findChannelByName(channelName) : NULL;
+
+    if (channel == NULL)
+    {
+        const std::string replyChannel = validChannelTarget ? channelName : "*";
+        server.sendToClient(client, Reply::numeric(serverName, client, "403", replyChannel, "No such channel"));
+        return (false);
+    }
+
+    // Without a topic parameter, return the current topic or RPL_NOTOPIC.
+    if (params.size() == 1)
+    {
+        if (channel->getTopic().empty())
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "331", channel->getName(), "No topic is set"));
+            return (true);
+        }
+
+        const std::string reply = Reply::numeric(serverName, client, "332", channel->getName(), channel->getTopic());
+
+        if (reply.size() > MAX_LINE_LEN - 2)
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "417", "", "Topic is too long to send"));
+            return (false);
+        }
+
+        server.sendToClient(client, reply);
+        return (true);
+    }
+
+    if (!channel->hasMember(client))
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "442", channel->getName(), "You're not on that channel"));
+        return (false);
+    }
+
+    if (channel->isTopicRestricted() && !channel->isOperator(client))
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "482", channel->getName(), "You're not channel operator"));
+        return (false);
+    }
+
+    const std::string &topic = params[1];
+    const std::string topicLine = clientPrefix(client) + " TOPIC " + channel->getName() + " :" + topic;
+
+    // Reserve room for the longest valid nickname in a later 332 reply.
+    const std::string maxTopicReply = ":" + serverName + " 332 123456789 " + channel->getName() + " :" + topic;
+
+    if (topicLine.size() > MAX_LINE_LEN - 2 || maxTopicReply.size() > MAX_LINE_LEN - 2)
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "417", "", "Topic is too long"));
+        return (false);
+    }
+
+    channel->setTopic(topic);
+    server.sendToClient(client, topicLine);
+    channel->sendToOtherMembers(server, client, topicLine);
+    return (true);
+}
