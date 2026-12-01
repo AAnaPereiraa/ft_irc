@@ -917,8 +917,12 @@ bool ChannelHandler::handleInvite(Server &server, Client &client, const Command 
         return (false);
     }
 
-    const std::string inviteLine = clientPrefix(client) + " INVITE " + target->getNickname() + " " + channel->getName();
-    const std::string invitingReply = ":" + serverName + " 341 " + client.getNickname() + " " + target->getNickname() + " " + channel->getName();
+    std::string inviteChannelName = channelName;
+    if (channel != NULL)
+        inviteChannelName = channel->getName();
+
+    const std::string inviteLine = clientPrefix(client) + " INVITE " + target->getNickname() + " " + inviteChannelName;
+    const std::string invitingReply = ":" + serverName + " 341 " + client.getNickname() + " " + target->getNickname() + " " + inviteChannelName;
 
     if (inviteLine.size() > MAX_LINE_LEN - 2 || invitingReply.size() > MAX_LINE_LEN - 2)
         throw std::length_error("handleInvite: INVITE line is too long");
