@@ -8,6 +8,73 @@
 #include <stdexcept>
 #include <ctime>
 #include <new>
+#include <limits>
+#include <sstream>
+
+// RFC 2811, section 4.2.9 defines the channel user limit.
+// Parse +l as a positive decimal value and reject overflow.
+static bool parsePositiveLimit(const std::string &value, std::size_t &limit)
+{
+    if (value.empty())
+        return (false);
+
+    std::size_t parsed = 0;
+    const std::size_t maxValue = std::numeric_limits<std::size_t>::max();
+
+    for (std::string::size_type i = 0; i < value.size(); ++i)
+    {
+        unsigned char c = static_cast<unsigned char>(value[i]);
+
+        if (c < '0' || c > '9')
+            return (false);
+
+        std::size_t digit = c - '0';
+
+        if (parsed > (maxValue - digit) / 10)
+            return (false);
+
+        parsed = parsed * 10 + digit;
+    }
+
+    if (parsed == 0)
+        return (false);
+
+    limit = parsed;
+    return (true);
+}
+
+// Builds RPL_CHANNELMODEIS (324); key and limit values are member-only.
+static std::string buildModeQueryLine(Client &client, const Channel &channel, const std::string &serverName)
+{
+    std::string modes = "+";
+    std::string parameters;
+
+    if (channel.isInviteOnly())
+        modes += "i";
+
+    if (channel.isTopicRestricted())
+        modes += "t";
+
+    // RFC 2811, sections 4.2.9 and 4.2.10, restrict these values to members.
+    if (channel.hasMember(client))
+    {
+        if (!channel.getKey().empty())
+        {
+            modes += "k";
+            parameters += " " + channel.getKey();
+        }
+
+        if (channel.getUserLimit() != 0)
+        {
+            std::ostringstream limit;
+            limit << channel.getUserLimit();
+            modes += "l";
+            parameters += " " + limit.str();
+        }
+    }
+
+    return (":" + serverName + " 324 " + client.getNickname() + " " + channel.getName() + " " + modes + parameters);
+}
 
 std::vector<std::string> ChannelHandler::splitCommaSeparated(const std::string &value)
 {
@@ -506,4 +573,267 @@ bool ChannelHandler::handleJoin(Server &server, Client &client, const Command &c
 
     // Report whether the client joined any channel.
     return (joined);
+}
+
+// Handles channel MODE queries and changes for i, t, k, o and l.
+bool ChannelHandler::handleMode(Server &server, Client &client, const Command &command, const std::string &serverName)
+{
+    if (!client.isRegistered())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "451", "", "You have not registered"));
+        return (false);
+    }
+
+    if (!hasChannelParameter(server, client, command, serverName))
+        return (false);
+
+    const std::vector<std::string> &params = command.getParams();
+    Channel *channel = server.findChannelByName(params[0]);
+
+    if (channel == NULL)
+    {
+        std::string replyTarget = params[0];
+        bool safeTarget = !replyTarget.empty() && replyTarget.size() <= 50;
+
+        if (safeTarget && replyTarget[0] == ':')
+            safeTarget = false;
+
+        for (std::string::size_type i = 0; safeTarget && i < replyTarget.size(); ++i)
+        {
+            unsigned char c = static_cast<unsigned char>(replyTarget[i]);
+            if (c <= 32 || c == 127)
+                safeTarget = false;
+        }
+
+        if (!safeTarget)
+            replyTarget = "*";
+
+        server.sendToClient(client, Reply::numeric(serverName, client, "403", replyTarget, "No such channel"));
+        return (false);
+    }
+
+    // MODE #channel with no mode string requests the current channel modes.
+    if (params.size() == 1)
+    {
+        const std::string line = buildModeQueryLine(client, *channel, serverName);
+
+        if (line.size() > MAX_LINE_LEN - 2)
+            throw std::length_error("handleMode: mode query reply is too long");
+
+        server.sendToClient(client, line);
+        return (true);
+    }
+
+    // '+' channels do not support configurable channel modes.
+    if (!channel->getName().empty() && channel->getName()[0] == '+')
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "477", channel->getName(), "Channel doesn't support modes"));
+        return (false);
+    }
+
+    if (!channel->isOperator(client))
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "482", channel->getName(), "You're not channel operator"));
+        return (false);
+    }
+
+    const std::string &modeSpec = params[1];
+
+    if (modeSpec.empty())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "MODE", "Invalid mode string"));
+        return (false);
+    }
+
+    /*
+     * Validate the complete mode string and count its required arguments
+     * before changing channel state, so missing parameters cannot cause
+     * a partially applied command.
+     */
+    char sign = 0;
+    bool hasModeLetter = false;
+    std::size_t requiredParams = 0;
+
+    for (std::string::size_type i = 0; i < modeSpec.size(); ++i)
+    {
+        const char mode = modeSpec[i];
+
+        if (mode == '+' || mode == '-')
+        {
+            sign = mode;
+            continue;
+        }
+
+        if (sign == 0)
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "461", "MODE", "Mode string must start with + or -"));
+            return (false);
+        }
+
+        if (mode != 'i' && mode != 't' && mode != 'k' && mode != 'o' && mode != 'l')
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "472", std::string(1, mode), "is unknown mode char to me"));
+            return (false);
+        }
+
+        hasModeLetter = true;
+
+        if (mode == 'k' || mode == 'o' || (mode == 'l' && sign == '+'))
+            ++requiredParams;
+    }
+
+    if (!hasModeLetter)
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "MODE", "Mode string has no modes"));
+        return (false);
+    }
+
+    if (requiredParams > 3)
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "MODE", "Too many mode parameters"));
+        return (false);
+    }
+
+    if (params.size() < 2 + requiredParams)
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "MODE", "Not enough parameters"));
+        return (false);
+    }
+
+    std::string changedModes;
+    std::string changedParams;
+    char lastOutputSign = 0;
+    std::size_t paramIndex = 2;
+    sign = 0;
+
+    for (std::string::size_type i = 0; i < modeSpec.size(); ++i)
+    {
+        const char mode = modeSpec[i];
+
+        if (mode == '+' || mode == '-')
+        {
+            sign = mode;
+            continue;
+        }
+
+        const bool takesParameter = mode == 'k' || mode == 'o' || (mode == 'l' && sign == '+');
+        std::string argument;
+
+        if (takesParameter)
+            argument = params[paramIndex++];
+
+        if (mode == 'k')
+        {
+            bool validKey = !argument.empty();
+
+            for (std::string::size_type j = 0; validKey && j < argument.size(); ++j)
+            {
+                unsigned char c = static_cast<unsigned char>(argument[j]);
+                if (c <= 32 || c == 127 || c == ',')
+                    validKey = false;
+            }
+
+            if (!validKey)
+            {
+                server.sendToClient(client, Reply::numeric(serverName, client, "461", "MODE", "Invalid channel key"));
+                continue;
+            }
+
+            if (sign == '+' && !channel->getKey().empty())
+            {
+                server.sendToClient(client, Reply::numeric(serverName, client, "467", channel->getName(), "Channel key already set"));
+                continue;
+            }
+        }
+
+        std::size_t newLimit = 0;
+
+        if (mode == 'l' && sign == '+' && !parsePositiveLimit(argument, newLimit))
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "461", "MODE", "Invalid user limit"));
+            continue;
+        }
+
+        Client *targetClient = NULL;
+
+        if (mode == 'o')
+        {
+            targetClient = server.findClientByNick(argument);
+
+            if (targetClient == NULL || !channel->hasMember(*targetClient))
+            {
+                server.sendToClient(client, Reply::numeric(serverName, client, "441", argument + " " + channel->getName(), "They aren't on that channel"));
+                continue;
+            }
+        }
+
+        bool changed = false;
+
+        if (mode == 'i')
+            changed = channel->isInviteOnly() != (sign == '+');
+        else if (mode == 't')
+            changed = channel->isTopicRestricted() != (sign == '+');
+        else if (mode == 'k')
+            changed = sign == '+' || !channel->getKey().empty();
+        else if (mode == 'o')
+            changed = channel->isOperator(*targetClient) != (sign == '+');
+        else if (mode == 'l')
+            changed = sign == '+' ? channel->getUserLimit() != newLimit : channel->getUserLimit() != 0;
+
+        if (!changed)
+            continue;
+
+        // Build and size-check the prospective broadcast before mutating state.
+        std::string nextModes = changedModes;
+        std::string nextParams = changedParams;
+        char nextOutputSign = lastOutputSign;
+
+        if (nextOutputSign != sign)
+        {
+            nextModes += sign;
+            nextOutputSign = sign;
+        }
+
+        nextModes += mode;
+
+        if (takesParameter)
+            nextParams += " " + argument;
+
+        const std::string line = clientPrefix(client) + " MODE " + channel->getName() + " " + nextModes + nextParams;
+
+        if (line.size() > MAX_LINE_LEN - 2)
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "461", "MODE", "Mode change is too long"));
+            continue;
+        }
+
+        if (mode == 'i')
+            channel->setInviteOnly(sign == '+');
+        else if (mode == 't')
+            channel->setTopicRestricted(sign == '+');
+        else if (mode == 'k')
+            channel->setKey(sign == '+' ? argument : std::string());
+        else if (mode == 'o')
+        {
+            if (sign == '+')
+                channel->addOperator(*targetClient);
+            else
+                channel->removeOperator(*targetClient);
+        }
+        else if (mode == 'l')
+            channel->setUserLimit(sign == '+' ? newLimit : 0);
+
+        changedModes = nextModes;
+        changedParams = nextParams;
+        lastOutputSign = nextOutputSign;
+    }
+
+    if (changedModes.empty())
+        return (false);
+
+    const std::string line = clientPrefix(client) + " MODE " + channel->getName() + " " + changedModes + changedParams;
+
+    server.sendToClient(client, line);
+    channel->sendToOtherMembers(server, client, line);
+    return (true);
 }

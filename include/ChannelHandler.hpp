@@ -50,6 +50,10 @@ class ChannelHandler
         // Processes PART for each requested channel.
         // Returns true if the client leaves at least one channel.
         static bool handlePart(Server &server, Client &client, const Command &command, const std::string &serverName);
+
+        // Handles channel mode queries and changes for i, t, k, o and l.
+        // Returns true if a query is answered or at least one change succeeds.
+        static bool handleMode(Server &server, Client &client, const Command &command, const std::string &serverName);
 };
 
 #endif
