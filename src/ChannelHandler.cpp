@@ -857,27 +857,37 @@ bool ChannelHandler::handleInvite(Server &server, Client &client, const Command 
 
     const std::string &targetNick = params[0];
     const std::string &channelName = params[1];
+    bool safeChannelParameter = !channelName.empty() && channelName[0] != ':';
+
+    for (std::string::size_type i = 0; safeChannelParameter && i < channelName.size(); ++i)
+    {
+        unsigned char c = static_cast<unsigned char>(channelName[i]);
+        if (c <= 32 || c == 127)
+            safeChannelParameter = false;
+    }
+
+    if (!safeChannelParameter)
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "INVITE", "Invalid channel parameter"));
+        return (false);
+    }
+
     const bool validChannelTarget = isValidJoinTarget(channelName);
     Channel *channel = validChannelTarget ? server.findChannelByName(channelName) : NULL;
 
-    if (channel == NULL)
+    if (channel != NULL)
     {
-        std::string replyChannel = validChannelTarget ? channelName : "*";
-        server.sendToClient(client, Reply::numeric(serverName, client, "403", replyChannel, "No such channel"));
-        return (false);
-    }
+        if (!channel->hasMember(client))
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "442", channel->getName(), "You're not on that channel"));
+            return (false);
+        }
 
-    if (!channel->hasMember(client))
-    {
-        server.sendToClient(client, Reply::numeric(serverName, client, "442", channel->getName(), "You're not on that channel"));
-        return (false);
-    }
-
-    // RFC 2812 section 3.2.7: invite-only channels require an operator to invite.
-    if (channel->isInviteOnly() && !channel->isOperator(client))
-    {
-        server.sendToClient(client, Reply::numeric(serverName, client, "482", channel->getName(), "You're not channel operator"));
-        return (false);
+        if (channel->isInviteOnly() && !channel->isOperator(client))
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "482", channel->getName(), "You're not channel operator"));
+            return (false);
+        }
     }
 
     Client *target = server.findClientByNick(targetNick);
@@ -901,7 +911,7 @@ bool ChannelHandler::handleInvite(Server &server, Client &client, const Command 
         return (false);
     }
 
-    if (channel->hasMember(*target))
+    if (channel != NULL && channel->hasMember(*target))
     {
         server.sendToClient(client, Reply::numeric(serverName, client, "443", target->getNickname() + " " + channel->getName(), "is already on channel"));
         return (false);
@@ -913,7 +923,8 @@ bool ChannelHandler::handleInvite(Server &server, Client &client, const Command 
     if (inviteLine.size() > MAX_LINE_LEN - 2 || invitingReply.size() > MAX_LINE_LEN - 2)
         throw std::length_error("handleInvite: INVITE line is too long");
 
-    channel->addInvitation(*target);
+    if (channel != NULL)
+        channel->addInvitation(*target);
     server.sendToClient(*target, inviteLine);
     server.sendToClient(client, invitingReply);
     return (true);
