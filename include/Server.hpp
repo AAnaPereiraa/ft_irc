@@ -25,6 +25,9 @@ class Server
 		// Every connected client, by socket fd. The Server owns them.
 		std::map<int, Client *>	_clients;
 
+		// Server owns the channels stored here.
+		std::map<std::string, Channel *> _channels;
+
 		// The server owns _listenFd: a copy would close the same fd twice.
 		// Declared private and never implemented to forbid copying (C++98).
 		Server(const Server &other);
@@ -63,7 +66,21 @@ class Server
 		// Returns NULL if not found; the caller must exclude itself when needed.
 		Client				*findClientByNick(const std::string &nick) const;
 
+		// Finds a channel by name using ASCII case-insensitive comparison.
 		Channel				*findChannelByName(const std::string &name) const;
+		// Creates a channel; returns NULL if the name is already in use.
+		// The caller must validate the name.
+		Channel				*createChannel(const std::string &name);
+		// Deletes an empty channel; returns false if missing or not empty.
+		// Any pointers to a deleted channel become invalid.
+		bool				removeEmptyChannel(const std::string &name);
+		// Returns non-owning pointers to channels containing client.
+		// Pointers become invalid when their channels are deleted.
+		std::vector<Channel *> getChannelsForClient(Client &client) const;
+		// Finds a safe channel by short name, without the leading '!'.
+		// Returns NULL if none exists or if multiple channels match.
+		// Sets ambiguous to true when multiple channels match.
+		Channel				*findSafeChannelByShortName(const std::string &shortName, bool &ambiguous) const;
 };
 
 #endif
