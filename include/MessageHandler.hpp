@@ -6,6 +6,7 @@
 class   Client;
 class   Command;
 class   Server;
+class   Channel;
 
 class   MessageHandler
 {
@@ -25,11 +26,14 @@ class   MessageHandler
         static std::string  formatPrivmsg(const Client &sender, const std::string &hostname, const std::string &target, const std::string &text);
         // Validates PRIVMSG and queues an error if its parameters are invalid.
         static bool         validatePrivmsgOrReply(Server &server, Client &sender, const Command &command, const std::string &serverName);
-
         // Delivers a validated PRIVMSG to a nickname, or queues an error.
-        static void deliverToNick(Server &server, Client &sender, const std::string &serverName, const std::string &hostname, const std::string &target, const std::string &text);
-        // Handles a PRIVMSG to a nick. Returns false for a channel target.
-        static bool handlePrivmsgToNick(Server &server, Client &sender, const Command &command, const std::string &serverName, const std::string &hostname);
+        static void         deliverToNick(Server &server, Client &sender, const std::string &serverName, const std::string &hostname, const std::string &target, const std::string &text);
+        // Delivers a validated PRIVMSG to a channel, or queues an error.
+        static void         deliverToChannel(Server &server, Client &sender, const std::string &serverName, const std::string &target, const std::string &text);
+        // Entry point registered in the Dispatcher: handles nick and channel targets.
+        static bool         handlePrivmsg(Server &server, Client &sender, const Command &command, const std::string &serverName);
+        // Handles NOTICE for nicks and channels; never queues error replies (RFC 2812 3.3.2).
+        static bool         handleNotice(Server &server, Client &sender, const Command &command, const std::string &serverName);
 };
 
 #endif
