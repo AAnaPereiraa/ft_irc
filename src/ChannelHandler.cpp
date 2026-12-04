@@ -10,6 +10,7 @@
 #include <new>
 #include <limits>
 #include <sstream>
+#include <iostream>
 
 // RFC 2811, section 4.2.9 defines the channel user limit.
 // Parse +l as a positive decimal value and reject overflow.
@@ -573,26 +574,16 @@ bool ChannelHandler::handleMode(Server &server, Client &client, const Command &c
         return (false);
 
     const std::vector<std::string> &params = command.getParams();
+    if (server.findClientByNick(params[0]) == &client)
+    {
+        std::cerr << "MODE: user modes are not supported" << std::endl;
+        return (false);
+    }
     Channel *channel = server.findChannelByName(params[0]);
 
     if (channel == NULL)
     {
-        std::string replyTarget = params[0];
-        bool safeTarget = !replyTarget.empty() && replyTarget.size() <= 50;
-
-        if (safeTarget && replyTarget[0] == ':')
-            safeTarget = false;
-
-        for (std::string::size_type i = 0; safeTarget && i < replyTarget.size(); ++i)
-        {
-            unsigned char c = static_cast<unsigned char>(replyTarget[i]);
-            if (c <= 32 || c == 127)
-                safeTarget = false;
-        }
-
-        if (!safeTarget)
-            replyTarget = "*";
-
+        const std::string replyTarget = safeReplyTarget(params[0], 50);
         server.sendToClient(client, Reply::numeric(serverName, client, "403", replyTarget, "No such channel"));
         return (false);
     }
@@ -603,7 +594,16 @@ bool ChannelHandler::handleMode(Server &server, Client &client, const Command &c
         const std::string line = buildModeQueryLine(client, *channel, serverName);
 
         if (line.size() > MAX_LINE_LEN - 2)
-            throw std::length_error("handleMode: mode query reply is too long");
+        {
+            const std::string error = Reply::numeric(
+                serverName, client, "461", "MODE", "Mode query reply is too long");
+
+            if (error.size() <= MAX_LINE_LEN - 2)
+                server.sendToClient(client, error);
+            else
+                std::cerr << "handleMode: error reply is too long" << std::endl;
+            return (false);
+        }
 
         server.sendToClient(client, line);
         return (true);
@@ -709,7 +709,8 @@ bool ChannelHandler::handleMode(Server &server, Client &client, const Command &c
 
         if (mode == 'k')
         {
-            bool validKey = !argument.empty();
+            const std::size_t maxKeyLength = 23;
+            bool validKey = !argument.empty() && (sign != '+' || argument.size() <= maxKeyLength);
 
             for (std::string::size_type j = 0; validKey && j < argument.size(); ++j)
             {
