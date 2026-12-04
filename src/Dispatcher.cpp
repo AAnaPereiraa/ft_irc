@@ -27,7 +27,7 @@ static const CommandEntry commands[] = {
     {"JOIN", ChannelHandler::handleJoin},
     {"PART", ChannelHandler::handlePart},
     {"PRIVMSG", 0},
-    {"KICK", 0},
+    {"KICK", ChannelHandler::handleKick},
     {"INVITE", ChannelHandler::handleInvite},
     {"TOPIC", ChannelHandler::handleTopic},
     {"MODE", ChannelHandler::handleMode}
