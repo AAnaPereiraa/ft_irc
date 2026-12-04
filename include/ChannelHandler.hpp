@@ -54,6 +54,9 @@ class ChannelHandler
         // Handles channel mode queries and changes for i, t, k, o and l.
         // Returns true if a query is answered or at least one change succeeds.
         static bool handleMode(Server &server, Client &client, const Command &command, const std::string &serverName);
+
+        // Invites a user to a channel and records the invitation for JOIN.
+        static bool handleInvite(Server &server, Client &client, const Command &command, const std::string &serverName);
 };
 
 #endif

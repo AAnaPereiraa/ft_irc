@@ -823,3 +823,115 @@ bool ChannelHandler::handleMode(Server &server, Client &client, const Command &c
     channel->sendToOtherMembers(server, client, line);
     return (true);
 }
+
+// Processes INVITE and stores the invitation for a later JOIN.
+bool ChannelHandler::handleInvite(Server &server, Client &client, const Command &command, const std::string &serverName)
+{
+    if (!client.isRegistered())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "451", "", "You have not registered"));
+        return (false);
+    }
+
+    const std::vector<std::string> &params = command.getParams();
+
+    if (params.size() < 2 || params[0].empty() || params[1].empty())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "INVITE", "Not enough parameters"));
+        return (false);
+    }
+
+    const std::string &targetNick = params[0];
+    const std::string &channelName = params[1];
+    bool safeChannelParameter = !channelName.empty() && channelName[0] != ':';
+
+    for (std::string::size_type i = 0; safeChannelParameter && i < channelName.size(); ++i)
+    {
+        unsigned char c = static_cast<unsigned char>(channelName[i]);
+        if (c <= 32 || c == 127)
+            safeChannelParameter = false;
+    }
+
+    if (!safeChannelParameter)
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "INVITE", "Invalid channel parameter"));
+        return (false);
+    }
+
+    if (!isValidJoinTarget(channelName))
+    {
+        const std::string replyTarget = safeReplyTarget(channelName, 50);
+        server.sendToClient(client, Reply::numeric(
+            serverName, client, "476", replyTarget, "Bad Channel Mask"));
+        return (false);
+    }
+
+    Channel *channel = server.findChannelByName(channelName);
+
+    if (channel != NULL)
+    {
+        if (!channel->hasMember(client))
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "442", channel->getName(), "You're not on that channel"));
+            return (false);
+        }
+
+        if (channel->isInviteOnly() && !channel->isOperator(client))
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "482", channel->getName(), "You're not channel operator"));
+            return (false);
+        }
+    }
+
+    Client *target = server.findClientByNick(targetNick);
+
+    if (target == NULL || !target->isRegistered())
+    {
+        std::string replyNick = targetNick;
+        bool safeReplyNick = !replyNick.empty() && replyNick.size() <= 9;
+
+        for (std::string::size_type i = 0; safeReplyNick && i < replyNick.size(); ++i)
+        {
+            unsigned char c = static_cast<unsigned char>(replyNick[i]);
+            if (c < 33 || c > 126)
+                safeReplyNick = false;
+        }
+
+        if (!safeReplyNick)
+            replyNick = "*";
+
+        server.sendToClient(client, Reply::numeric(serverName, client, "401", replyNick, "No such nick/channel"));
+        return (false);
+    }
+
+    if (channel != NULL && channel->hasMember(*target))
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "443", target->getNickname() + " " + channel->getName(), "is already on channel"));
+        return (false);
+    }
+
+    std::string inviteChannelName = channelName;
+    if (channel != NULL)
+        inviteChannelName = channel->getName();
+
+    const std::string inviteLine = clientPrefix(client) + " INVITE " + target->getNickname() + " " + inviteChannelName;
+    const std::string invitingReply = ":" + serverName + " 341 " + client.getNickname() + " " + target->getNickname() + " " + inviteChannelName;
+
+    if (inviteLine.size() > MAX_LINE_LEN - 2 || invitingReply.size() > MAX_LINE_LEN - 2)
+    {
+        const std::string error = Reply::numeric(
+            serverName, client, "461", "INVITE", "INVITE reply is too long");
+
+        if (error.size() <= MAX_LINE_LEN - 2)
+            server.sendToClient(client, error);
+        else
+            std::cerr << "handleInvite: error reply is too long" << std::endl;
+        return (false);
+    }
+
+    if (channel != NULL)
+        channel->addInvitation(*target);
+    server.sendToClient(*target, inviteLine);
+    server.sendToClient(client, invitingReply);
+    return (true);
+}
