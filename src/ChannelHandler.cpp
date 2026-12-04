@@ -1062,22 +1062,7 @@ bool ChannelHandler::handleKick(Server &server, Client &client, const Command &c
     {
         const std::string &channelTarget = channels.size() == 1 ? channels[0] : channels[i];
         const std::string &userTarget = users[i];
-
-        std::string replyChannel = channelTarget;
-        bool safeChannel = !replyChannel.empty() && replyChannel.size() <= 50;
-
-        if (safeChannel && replyChannel[0] == ':')
-            safeChannel = false;
-
-        for (std::string::size_type j = 0; safeChannel && j < replyChannel.size(); ++j)
-        {
-            unsigned char c = static_cast<unsigned char>(replyChannel[j]);
-            if (c <= 32 || c == 127)
-                safeChannel = false;
-        }
-
-        if (!safeChannel)
-            replyChannel = "*";
+        const std::string replyChannel = safeReplyTarget(channelTarget, 50);
 
         if (!isValidJoinTarget(channelTarget))
         {
