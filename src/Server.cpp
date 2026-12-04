@@ -1,6 +1,7 @@
 #include "Server.hpp"
 #include "Client.hpp"
 #include "Command.hpp"
+#include "Channel.hpp"
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -12,6 +13,8 @@
 #include <cerrno>
 #include <iostream>
 #include <stdexcept>
+#include <memory>
+#include <utility>
 
 // ---------------------------------------------------------------------------
 // Signals
@@ -64,6 +67,10 @@ Server::Server(int port, const std::string &password)
 
 Server::~Server()
 {
+	// Server owns the channels; delete them before deleting their clients.
+    for (std::map<std::string, Channel *>::iterator it = _channels.begin(); it != _channels.end(); ++it)
+    	delete it->second;
+    _channels.clear();
 	for (std::map<int, Client *>::iterator it = _clients.begin(); it != _clients.end(); ++it)
 	{
 		close(it->first);
@@ -407,7 +414,7 @@ bool Server::flushClient(size_t index)
 }
 
 // Closes the client's socket, frees the Client and removes its poll entry.
-// TODO(disconnection issue): remove the client from channels and notify them.
+// TODO: notify affected users when a client disconnects.
 void Server::disconnectClient(size_t index)
 {
 	const int fd = _pollFds[index].fd;
@@ -415,6 +422,23 @@ void Server::disconnectClient(size_t index)
 	std::map<int, Client *>::iterator it = _clients.find(fd);
 	if (it != _clients.end())
 	{
+		// Remove memberships before deleting the client to avoid dangling pointers.
+		// Delete channels that become empty.
+        std::map<std::string, Channel *>::iterator channelIt = _channels.begin();
+
+        while (channelIt != _channels.end())
+        {
+			// Advance before erasing: erase invalidates the current iterator.
+            std::map<std::string, Channel *>::iterator current = channelIt++;
+            Channel *channel = current->second;
+			channel->removeInvitation(*it->second);
+
+            if (channel->removeMember(*it->second) && channel->isEmpty())
+            {
+                delete channel;
+                _channels.erase(current);
+            }
+        }
 		delete it->second;
 		_clients.erase(it);
 	}
@@ -443,7 +467,7 @@ int Server::getListenFd() const
 	return _listenFd;
 }
 
-static bool sameNickname(const std::string &first, const std::string &second)
+static bool sameAsciiCase(const std::string &first, const std::string &second)
 {
     if (first.size() != second.size())
         return (false);
@@ -464,6 +488,37 @@ static bool sameNickname(const std::string &first, const std::string &second)
     return (true);
 }
 
+static unsigned char foldChannelCharacter(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return (c + ('a' - 'A'));
+
+    if (c == '[')
+        return ('{');
+    if (c == ']')
+        return ('}');
+    if (c == '\\')
+        return ('|');
+    if (c == '~')
+        return ('^');
+
+    return (c);
+}
+
+static bool sameChannelName(const std::string &first, const std::string &second)
+{
+    if (first.size() != second.size())
+        return (false);
+
+    for (std::string::size_type i = 0; i < first.size(); ++i)
+    {
+        if (foldChannelCharacter(static_cast<unsigned char>(first[i]))
+            != foldChannelCharacter(static_cast<unsigned char>(second[i])))
+            return (false);
+    }
+    return (true);
+}
+
 Client *Server::findClientByNick(const std::string &nick) const
 {
     for (std::map<int, Client *>::const_iterator it = _clients.begin();
@@ -471,8 +526,50 @@ Client *Server::findClientByNick(const std::string &nick) const
     {
         Client *client = it->second;
 
-        if (client->hasNickname() && sameNickname(client->getNickname(), nick))
+        if (client->hasNickname() && sameAsciiCase(client->getNickname(), nick))
             return (client);
     }
     return (NULL);
+}
+
+Channel *Server::findChannelByName(const std::string &name) const
+{
+    for (std::map<std::string, Channel *>::const_iterator it = _channels.begin();
+         it != _channels.end(); ++it)
+    {
+        if (sameChannelName(it->first, name))
+            return (it->second);
+    }
+    return (NULL);
+}
+
+Channel *Server::createChannel(const std::string &name)
+{
+    if (findChannelByName(name) != NULL)
+        return (NULL);
+
+    std::auto_ptr<Channel> channel(new Channel(name));
+
+    if (!_channels.insert(std::make_pair(name, channel.get())).second)
+        return (NULL);
+
+    return (channel.release());
+}
+
+bool Server::removeEmptyChannel(const std::string &name)
+{
+    for (std::map<std::string, Channel *>::iterator it = _channels.begin();
+         it != _channels.end(); ++it)
+    {
+        if (sameChannelName(it->first, name))
+        {
+            if (!it->second->isEmpty())
+                return (false);
+
+            delete it->second;
+            _channels.erase(it);
+            return (true);
+        }
+    }
+    return (false);
 }
