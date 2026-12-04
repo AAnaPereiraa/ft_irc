@@ -4,6 +4,9 @@
 #include "Client.hpp"
 #include "Server.hpp"
 #include "Reply.hpp"
+#include "ChannelHandler.hpp"
+#include <exception>
+#include <iostream>
 
 typedef bool (*CommandHandler)(Server &, Client &, const Command &, const std::string &);
 
@@ -21,8 +24,8 @@ static const CommandEntry commands[] = {
     {"PONG", 0},
     {"QUIT", 0},
     {"NOTICE", 0},
-    {"JOIN", 0},
-    {"PART", 0},
+    {"JOIN", ChannelHandler::handleJoin},
+    {"PART", ChannelHandler::handlePart},
     {"PRIVMSG", 0},
     {"KICK", 0},
     {"INVITE", 0},
@@ -77,36 +80,45 @@ bool Dispatcher::rejectBeforeRegistration(Server &server, Client &client, const 
 
 bool Dispatcher::dispatch(Server &server, Client &client, const Command &command, const std::string &serverName, const std::string &version, const std::string &creationDate, bool &accepted)
 {
-    accepted = false;
-
-    if (rejectBeforeRegistration(server, client, command, serverName))
-        return (true);
-
-    if (!dispatchHandler(server, client, command, serverName, accepted))
+    try
     {
-        if (command.getName() == "NOTICE")
+        accepted = false;
+
+        if (rejectBeforeRegistration(server, client, command, serverName))
             return (true);
 
-        if (isKnownCommand(command.getName()))
-            return (false);
+        if (!dispatchHandler(server, client, command, serverName, accepted))
+        {
+            if (command.getName() == "NOTICE")
+                return (true);
 
-        std::string reply = Reply::numeric(serverName, client, "421", command.getName(), "Unknown command");
+            if (isKnownCommand(command.getName()))
+                return (false);
 
-        // A very long command name may not fit in the numeric reply.
-        if (reply.size() > MAX_LINE_LEN - 2)
-            reply = Reply::numeric(serverName, client, "421", "*", "Unknown command");
+            std::string reply = Reply::numeric(serverName, client, "421", command.getName(), "Unknown command");
 
-        server.sendToClient(client, reply);
+            // A very long command name may not fit in the numeric reply.
+            if (reply.size() > MAX_LINE_LEN - 2)
+                reply = Reply::numeric(serverName, client, "421", "*", "Unknown command");
+
+            server.sendToClient(client, reply);
+            return (true);
+        }
+
+        if (accepted && client.tryCompleteRegistration())
+        {
+            server.sendToClient(client, Reply::welcome(serverName, client, client.getHostname()));
+            server.sendToClient(client, Reply::yourHost(serverName, client, version));
+            server.sendToClient(client, Reply::created(serverName, client, creationDate));
+            server.sendToClient(client, Reply::myInfo(serverName, client, version));
+        }
+
         return (true);
     }
-
-    if (accepted && client.tryCompleteRegistration())
+    catch (const std::exception &e)
     {
-        server.sendToClient(client, Reply::welcome(serverName, client, client.getHostname()));
-        server.sendToClient(client, Reply::yourHost(serverName, client, version));
-        server.sendToClient(client, Reply::created(serverName, client, creationDate));
-        server.sendToClient(client, Reply::myInfo(serverName, client, version));
+        accepted = false;
+        std::cerr << "Dispatcher: command " << command.getName() << " failed: " << e.what() << std::endl;
+        return (true);
     }
-
-    return (true);
 }
