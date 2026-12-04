@@ -80,16 +80,16 @@ void MessageHandler::deliverToNick(Server &server, Client &sender, const std::st
 
     if (recipient == NULL || !recipient->isRegistered())
     {
-        std::string error = Reply::numeric(serverName, sender, "401", target, "No such nick");
+        std::string error = Reply::numeric(serverName, sender, "401", target, "No such nick/channel");
 
         if (error.size() > MAX_LINE_LEN - 2)
-            error = Reply::numeric(serverName, sender, "401", "*", "No such nick");
+            error = Reply::numeric(serverName, sender, "401", "*", "No such nick/channel");
 
         server.sendToClient(sender, error);
         return;
     }
 
-    std::string message = formatPrivmsg(sender, hostname, target, text);
+    std::string message = formatPrivmsg(sender, hostname, recipient->getNickname(), text);
 
     if (message.size() > MAX_LINE_LEN - 2)
     {
@@ -209,7 +209,7 @@ bool MessageHandler::handleNotice(Server &server, Client &sender, const Command 
             if (recipient == NULL || !recipient->isRegistered())
                 continue;
 
-            const std::string line = formatLine(sender, sender.getHostname(), "NOTICE", targets[i], params[1]);
+            const std::string line = formatLine(sender, sender.getHostname(), "NOTICE", recipient->getNickname(), params[1]);
 
             if (line.size() <= MAX_LINE_LEN - 2)
                 server.sendToClient(*recipient, line);
