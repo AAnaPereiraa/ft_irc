@@ -15,6 +15,11 @@ The registration tests (ReplyTestCase) read the numeric replies. While the
 server does not answer yet (dispatcher not wired, #24) they are skipped
 with a visible reason, and run by themselves once it does.
 
+The channel and message tests (ChannelTestCase: JOIN, PART, MODE, INVITE,
+TOPIC, KICK, PRIVMSG, NOTICE, PRs #42-#48) work the same way. The groups
+marked "(review)" check what was asked in those PR reviews, and fail until
+the fixes land.
+
 Everything runs twice: once normally, then with the server under valgrind
 (memory leaks, memory errors, sockets left open). Full logs of every server
 run are saved in tests/.logs/.
@@ -964,6 +969,620 @@ class TestRegistrationReview(ReplyTestCase):
                 self.assertEqual(params[1], line.split()[0].decode(), "421 names the command")
 
 
+class ChannelTestCase(ReplyTestCase):
+    """Base for the channel and message tests (PRs #42-#48).
+
+    The server is shared by the whole class, so every test uses its own
+    nicks and channel names."""
+
+    def send(self, sock, *lines):
+        sock.sendall("".join(line + "\r\n" for line in lines).encode())
+
+    def expect_msg(self, sock, command):
+        """Read until a `command` message (JOIN, PRIVMSG...) arrives; return
+        (source, params), source being the "nick!user@host" that sent it."""
+        seen = []
+        while True:
+            raw = self.read_line(sock, TIMEOUT)
+            if raw is None:
+                self.fail("expected %s, got %s" % (command, ", ".join(seen) or "nothing"))
+            got, params = self.parse(raw)
+            if got == command:
+                text = raw.decode("utf-8", "replace")
+                source = text[1:].split(" ", 1)[0] if text.startswith(":") else ""
+                return source, params
+            seen.append(got)
+
+    def join(self, sock, channel, key=None):
+        """JOIN `channel` and read up to its 366; return the 353 names."""
+        self.send(sock, "JOIN " + channel + (" " + key if key else ""))
+        names, seen = [], []
+        while True:
+            raw = self.read_line(sock, TIMEOUT)
+            if raw is None:
+                self.fail("JOIN %s: expected 366, got %s" % (channel, ", ".join(seen) or "nothing"))
+            code, params = self.parse(raw)
+            if code == "353" and params[2].lower() == channel.lower():
+                names += params[-1].split()
+            elif code == "366" and params[1].lower() == channel.lower():
+                return names
+            seen.append(code)
+
+    def drain(self, *socks):
+        """Throw away everything already sent to these clients."""
+        for sock in socks:
+            while self.read_line(sock, QUIET) is not None:
+                pass
+
+    def assert_no_reply(self, sock):
+        """Nothing at all comes back, and the connection stays open."""
+        raw = self.read_line(sock, QUIET)
+        self.assertIsNone(raw, "unexpected reply %r" % raw)
+        self.assert_still_open(sock)
+
+    def channel(self, name, *nicks):
+        """Register `nicks`; the first creates `name` (operator), the others
+        join it. Returns the sockets with nothing left to read."""
+        socks = [self.register(nick, user=nick) for nick in nicks]
+        for sock in socks:
+            self.join(sock, name)
+        self.drain(*socks)
+        return socks
+
+
+class TestJoinPart(ChannelTestCase):
+    """JOIN / PART and channel storage (PRs #42, #43)"""
+    title = "Channels: JOIN / PART"
+
+    def test_join_creates_channel(self):
+        """JOIN new channel -> JOIN, 353 @creator, 366"""
+        a = self.register("jpa1", user="ua")
+        self.send(a, "JOIN #jp1")
+        source, params = self.expect_msg(a, "JOIN")
+        self.assertTrue(source.startswith("jpa1!ua@"), "JOIN source %r" % source)
+        self.assertEqual(params, ["#jp1"])
+        names = self.expect(a, "353")
+        self.assertEqual(names[2], "#jp1", "353 channel")
+        self.assertEqual(names[-1].split(), ["@jpa1"], "creator is operator")
+        self.assertEqual(self.expect(a, "366")[1], "#jp1")
+
+    def test_second_member(self):
+        """2nd JOIN: everyone sees it, 353 lists both"""
+        a, = self.channel("#jp2", "jpa2")
+        b = self.register("jpb2")
+        self.assertEqual(sorted(self.join(b, "#jp2")), ["@jpa2", "jpb2"])
+        source, params = self.expect_msg(a, "JOIN")
+        self.assertTrue(source.startswith("jpb2!"), "JOIN source %r" % source)
+        self.assertEqual(params, ["#jp2"])
+
+    def test_channel_name_case_insensitive(self):
+        """#CaseA and #casea are the same channel"""
+        self.channel("#CaseA", "jpa3")
+        b = self.register("jpb3")
+        self.assertIn("@jpa3", self.join(b, "#casea"))
+
+    def test_join_several(self):
+        """JOIN #a,#b joins both"""
+        a = self.register("jpa4")
+        self.send(a, "JOIN #jp4a,#jp4b")
+        self.assertEqual(self.expect(a, "366")[1], "#jp4a")
+        self.assertEqual(self.expect(a, "366")[1], "#jp4b")
+
+    def test_bad_channel_names(self):
+        """bad channel names -> 476"""
+        a = self.register("jpa5")
+        for name in ("foo", "#", "#" + "x" * 50):
+            with self.subTest(name=name[:12]):
+                self.send(a, "JOIN " + name)
+                self.expect(a, "476")
+
+    def test_join_without_param(self):
+        """JOIN without parameter -> 461"""
+        a = self.register("jpa6")
+        self.send(a, "JOIN")
+        self.assertEqual(self.expect(a, "461")[1], "JOIN")
+
+    def test_join_twice_is_silent(self):
+        """JOIN a channel you are on: no reply"""
+        a, = self.channel("#jp7", "jpa7")
+        self.send(a, "JOIN #jp7")
+        self.assert_no_reply(a)
+
+    def test_join_zero_parts_all(self):
+        """JOIN 0 leaves every channel"""
+        a = self.register("jpa8")
+        self.join(a, "#jp8a")
+        self.join(a, "#jp8b")
+        b, = self.channel("#jp8a", "jpb8")
+        self.drain(a)
+        self.send(a, "JOIN 0")
+        self.assertEqual(sorted([self.expect_msg(a, "PART")[1][0],
+                                 self.expect_msg(a, "PART")[1][0]]), ["#jp8a", "#jp8b"])
+        source, params = self.expect_msg(b, "PART")
+        self.assertTrue(source.startswith("jpa8!"), "PART source %r" % source)
+
+    def test_part(self):
+        """PART with reason reaches every member"""
+        a, b = self.channel("#jp9", "jpa9", "jpb9")
+        self.send(b, "PART #jp9 :see you")
+        for sock in (a, b):
+            source, params = self.expect_msg(sock, "PART")
+            self.assertTrue(source.startswith("jpb9!"), "PART source %r" % source)
+            self.assertEqual(params, ["#jp9", "see you"])
+
+    def test_part_errors(self):
+        """PART errors: 403, 442, 461"""
+        self.channel("#jp10", "jpa10")
+        b = self.register("jpb10")
+        self.send(b, "PART #nochan10")
+        self.expect(b, "403")
+        self.send(b, "PART #jp10")
+        self.expect(b, "442")
+        self.send(b, "PART")
+        self.expect(b, "461")
+
+    def test_empty_channel_is_deleted(self):
+        """last member leaves: channel is created anew"""
+        a, = self.channel("#jp11", "jpa11")
+        self.send(a, "PART #jp11")
+        self.expect_msg(a, "PART")
+        b = self.register("jpb11")
+        self.assertEqual(self.join(b, "#jp11"), ["@jpb11"], "new channel, new operator")
+
+    def test_disconnect_leaves_channels(self):
+        """disconnected client is no longer a member"""
+        a, b = self.channel("#jp12", "jpa12", "jpb12")
+        b.close()
+        time.sleep(QUIET)
+        c = self.register("jpc12")
+        self.assertEqual(sorted(self.join(c, "#jp12")), ["@jpa12", "jpc12"])
+
+
+class TestChannelMode(ChannelTestCase):
+    """MODE i, t, k, o, l (PR #44)"""
+    title = "Channels: MODE"
+
+    def test_mode_query(self):
+        """MODE #chan -> 324"""
+        a, = self.channel("#mo1", "moa1")
+        self.send(a, "MODE #mo1")
+        self.assertEqual(self.expect(a, "324")[1:3], ["#mo1", "+"])
+
+    def test_invite_only(self):
+        """+i is announced and blocks JOIN with 473"""
+        a, b = self.channel("#mo2", "moa2", "mob2")
+        self.send(a, "MODE #mo2 +i")
+        source, params = self.expect_msg(b, "MODE")
+        self.assertTrue(source.startswith("moa2!"), "MODE source %r" % source)
+        self.assertEqual(params, ["#mo2", "+i"])
+        c = self.register("moc2")
+        self.send(c, "JOIN #mo2")
+        self.expect(c, "473")
+
+    def test_key(self):
+        """+k: JOIN needs the key (475); -k removes it"""
+        a, = self.channel("#mo3", "moa3")
+        self.send(a, "MODE #mo3 +k s3cret")
+        self.assertEqual(self.expect_msg(a, "MODE")[1], ["#mo3", "+k", "s3cret"])
+        b = self.register("mob3")
+        self.send(b, "JOIN #mo3")
+        self.expect(b, "475")
+        self.send(b, "JOIN #mo3 wrong")
+        self.expect(b, "475")
+        self.join(b, "#mo3", "s3cret")
+        self.send(a, "MODE #mo3 -k s3cret")
+        self.expect_msg(a, "MODE")
+        c = self.register("moc3")
+        self.join(c, "#mo3")
+
+    def test_key_only_shown_to_members(self):
+        """324 shows the key to members only"""
+        a, = self.channel("#mo4", "moa4")
+        self.send(a, "MODE #mo4 +k hidden4")
+        self.drain(a)
+        self.send(a, "MODE #mo4")
+        self.assertEqual(self.expect(a, "324")[2:], ["+k", "hidden4"])
+        b = self.register("mob4")
+        self.send(b, "MODE #mo4")
+        self.assertNotIn("hidden4", self.expect(b, "324"))
+
+    def test_limit(self):
+        """+l 1 blocks JOIN with 471; -l lifts it"""
+        a, = self.channel("#mo5", "moa5")
+        self.send(a, "MODE #mo5 +l 1")
+        self.assertEqual(self.expect_msg(a, "MODE")[1], ["#mo5", "+l", "1"])
+        b = self.register("mob5")
+        self.send(b, "JOIN #mo5")
+        self.expect(b, "471")
+        self.send(a, "MODE #mo5 -l")
+        self.expect_msg(a, "MODE")
+        self.join(b, "#mo5")
+
+    def test_bad_limit(self):
+        """+l 0 / +l abc -> 461"""
+        a, = self.channel("#mo6", "moa6")
+        for value in ("0", "abc", "-5"):
+            with self.subTest(value=value):
+                self.send(a, "MODE #mo6 +l " + value)
+                self.expect(a, "461")
+        self.expect_none(a, "MODE")
+
+    def test_operator(self):
+        """+o lets a member change modes; -o takes it back"""
+        a, b = self.channel("#mo7", "moa7", "mob7")
+        self.send(a, "MODE #mo7 +o mob7")
+        self.assertEqual(self.expect_msg(b, "MODE")[1], ["#mo7", "+o", "mob7"])
+        self.expect_msg(a, "MODE")                  # a's own echo of +o
+        self.send(b, "MODE #mo7 +t")
+        self.assertEqual(self.expect_msg(a, "MODE")[1], ["#mo7", "+t"])
+        self.send(a, "MODE #mo7 -o mob7")
+        self.expect_msg(b, "MODE")
+        self.send(b, "MODE #mo7 -t")
+        self.expect(b, "482")
+
+    def test_operator_shown_in_names(self):
+        """+o member gets @ in NAMES"""
+        a, b = self.channel("#mo8", "moa8", "mob8")
+        self.send(a, "MODE #mo8 +o mob8")
+        self.expect_msg(a, "MODE")
+        c = self.register("moc8")
+        self.assertEqual(sorted(self.join(c, "#mo8")), ["@moa8", "@mob8", "moc8"])
+
+    def test_op_target_not_on_channel(self):
+        """+o for a nick not on the channel -> 441"""
+        a, = self.channel("#mo9", "moa9")
+        self.register("mob9")
+        for nick in ("mob9", "nobody9"):
+            with self.subTest(nick=nick):
+                self.send(a, "MODE #mo9 +o " + nick)
+                self.expect(a, "441")
+
+    def test_not_operator(self):
+        """MODE change by a non-operator -> 482"""
+        a, b = self.channel("#mo10", "moa10", "mob10")
+        self.send(b, "MODE #mo10 +i")
+        self.expect(b, "482")
+        self.expect_none(a, "MODE")
+
+    def test_unknown_mode(self):
+        """unknown mode letter -> 472"""
+        a, = self.channel("#mo11", "moa11")
+        self.send(a, "MODE #mo11 +x")
+        self.assertEqual(self.expect(a, "472")[1], "x")
+
+    def test_missing_mode_parameter(self):
+        """+k / +o / +l without parameter -> 461"""
+        a, = self.channel("#mo12", "moa12")
+        for mode in ("+k", "+o", "+l"):
+            with self.subTest(mode=mode):
+                self.send(a, "MODE #mo12 " + mode)
+                self.expect(a, "461")
+
+    def test_no_such_channel(self):
+        """MODE on a channel that does not exist -> 403"""
+        a = self.register("moa13")
+        self.send(a, "MODE #nochan13 +i")
+        self.expect(a, "403")
+
+    def test_several_modes(self):
+        """+it in one command, announced once"""
+        a, b = self.channel("#mo14", "moa14", "mob14")
+        self.send(a, "MODE #mo14 +it")
+        self.assertEqual(self.expect_msg(b, "MODE")[1], ["#mo14", "+it"])
+        self.send(a, "MODE #mo14")
+        self.assertEqual(self.expect(a, "324")[2], "+it")
+
+
+class TestInvite(ChannelTestCase):
+    """INVITE (PR #45)"""
+    title = "Channels: INVITE"
+
+    def test_invite_to_invite_only(self):
+        """operator invites: INVITE + 341, then JOIN works"""
+        a, = self.channel("#iv1", "iva1")
+        self.send(a, "MODE #iv1 +i")
+        self.expect_msg(a, "MODE")
+        b = self.register("ivb1")
+        self.send(a, "INVITE ivb1 #iv1")
+        self.assertEqual(self.expect(a, "341"), ["iva1", "ivb1", "#iv1"])
+        source, params = self.expect_msg(b, "INVITE")
+        self.assertTrue(source.startswith("iva1!"), "INVITE source %r" % source)
+        self.assertEqual(params, ["ivb1", "#iv1"])
+        self.join(b, "#iv1")
+
+    def test_invite_only_needs_operator(self):
+        """non-operator INVITE on +i channel -> 482"""
+        a, b = self.channel("#iv2", "iva2", "ivb2")
+        self.send(a, "MODE #iv2 +i")
+        self.expect_msg(b, "MODE")
+        self.register("ivc2")
+        self.send(b, "INVITE ivc2 #iv2")
+        self.expect(b, "482")
+
+    def test_member_invites_open_channel(self):
+        """any member may invite to a channel without +i"""
+        a, b = self.channel("#iv3", "iva3", "ivb3")
+        self.register("ivc3")
+        self.send(b, "INVITE ivc3 #iv3")
+        self.expect(b, "341")
+
+    def test_invite_not_member(self):
+        """INVITE to a channel you are not on -> 442"""
+        self.channel("#iv4", "iva4")
+        b = self.register("ivb4")
+        self.register("ivc4")
+        self.send(b, "INVITE ivc4 #iv4")
+        self.expect(b, "442")
+
+    def test_invite_already_member(self):
+        """INVITE someone already on the channel -> 443"""
+        a, b = self.channel("#iv5", "iva5", "ivb5")
+        self.send(a, "INVITE ivb5 #iv5")
+        self.expect(a, "443")
+
+    def test_invite_unknown_nick(self):
+        """INVITE an unknown nick -> 401"""
+        a, = self.channel("#iv6", "iva6")
+        self.send(a, "INVITE nobody6 #iv6")
+        self.expect(a, "401")
+
+    def test_invite_nonexistent_channel(self):
+        """INVITE to a channel that does not exist yet"""
+        a = self.register("iva7")
+        b = self.register("ivb7")
+        self.send(a, "INVITE ivb7 #iv7")
+        self.expect(a, "341")
+        self.assertEqual(self.expect_msg(b, "INVITE")[1], ["ivb7", "#iv7"])
+
+    def test_invite_missing_params(self):
+        """INVITE with one parameter -> 461"""
+        a = self.register("iva8")
+        self.send(a, "INVITE iva8")
+        self.expect(a, "461")
+
+
+class TestTopic(ChannelTestCase):
+    """TOPIC (PR #46)"""
+    title = "Channels: TOPIC"
+
+    def test_no_topic(self):
+        """TOPIC query, no topic set -> 331"""
+        a, = self.channel("#to1", "toa1")
+        self.send(a, "TOPIC #to1")
+        self.expect(a, "331")
+
+    def test_set_and_query(self):
+        """set: every member sees TOPIC; query -> 332"""
+        a, b = self.channel("#to2", "toa2", "tob2")
+        self.send(a, "TOPIC #to2 :hello world")
+        for sock in (a, b):
+            source, params = self.expect_msg(sock, "TOPIC")
+            self.assertTrue(source.startswith("toa2!"), "TOPIC source %r" % source)
+            self.assertEqual(params, ["#to2", "hello world"])
+        self.send(b, "TOPIC #to2")
+        self.assertEqual(self.expect(b, "332")[1:], ["#to2", "hello world"])
+
+    def test_topic_sent_on_join(self):
+        """JOIN a channel with a topic -> 332"""
+        a, = self.channel("#to3", "toa3")
+        self.send(a, "TOPIC #to3 :welcome")
+        self.expect_msg(a, "TOPIC")
+        b = self.register("tob3")
+        self.send(b, "JOIN #to3")
+        self.assertEqual(self.expect(b, "332")[-1], "welcome")
+        self.expect(b, "366")
+
+    def test_topic_restricted(self):
+        """+t: only operators set the topic (482)"""
+        a, b = self.channel("#to4", "toa4", "tob4")
+        self.send(b, "TOPIC #to4 :free for all")
+        self.expect_msg(a, "TOPIC")
+        self.send(a, "MODE #to4 +t")
+        self.expect_msg(b, "MODE")
+        self.send(b, "TOPIC #to4 :not allowed")
+        self.expect(b, "482")
+        self.send(a, "TOPIC #to4 :ops only")
+        self.expect_msg(b, "TOPIC")
+
+    def test_not_member(self):
+        """set topic of a channel you are not on -> 442"""
+        self.channel("#to5", "toa5")
+        b = self.register("tob5")
+        self.send(b, "TOPIC #to5 :hi")
+        self.expect(b, "442")
+
+    def test_clear_topic(self):
+        """TOPIC #chan : clears it -> 331 afterwards"""
+        a, = self.channel("#to6", "toa6")
+        self.send(a, "TOPIC #to6 :something")
+        self.expect_msg(a, "TOPIC")
+        self.send(a, "TOPIC #to6 :")
+        self.expect_msg(a, "TOPIC")
+        self.send(a, "TOPIC #to6")
+        self.expect(a, "331")
+
+    def test_errors(self):
+        """TOPIC errors: 403, 461"""
+        a = self.register("toa7")
+        self.send(a, "TOPIC #nochan7")
+        self.expect(a, "403")
+        self.send(a, "TOPIC")
+        self.expect(a, "461")
+
+    def test_topic_too_long(self):
+        """topic that cannot fit a reply -> 417"""
+        a, = self.channel("#to8", "toa8")
+        self.send(a, "TOPIC #to8 :" + "x" * 480)
+        self.expect(a, "417")
+
+
+class TestKick(ChannelTestCase):
+    """KICK (PR #47)"""
+    title = "Channels: KICK"
+
+    def test_kick(self):
+        """KICK reaches every member, target is removed"""
+        a, b, c = self.channel("#ki1", "kia1", "kib1", "kic1")
+        self.send(a, "KICK #ki1 kib1 :behave")
+        for sock in (a, b, c):
+            source, params = self.expect_msg(sock, "KICK")
+            self.assertTrue(source.startswith("kia1!"), "KICK source %r" % source)
+            self.assertEqual(params, ["#ki1", "kib1", "behave"])
+        self.send(b, "PRIVMSG #ki1 :still here?")
+        self.expect(b, "404")
+
+    def test_kick_several(self):
+        """KICK #chan a,b kicks both"""
+        a, b, c = self.channel("#ki2", "kia2", "kib2", "kic2")
+        self.send(a, "KICK #ki2 kib2,kic2")
+        self.assertEqual(self.expect_msg(a, "KICK")[1][:2], ["#ki2", "kib2"])
+        self.assertEqual(self.expect_msg(a, "KICK")[1][:2], ["#ki2", "kic2"])
+
+    def test_kick_needs_operator(self):
+        """KICK by a non-operator -> 482"""
+        a, b = self.channel("#ki3", "kia3", "kib3")
+        self.send(b, "KICK #ki3 kia3")
+        self.expect(b, "482")
+        self.expect_none(a, "KICK")
+
+    def test_kick_errors(self):
+        """KICK errors: 441, 442, 403, 461"""
+        a, = self.channel("#ki4", "kia4")
+        b = self.register("kib4")
+        self.send(a, "KICK #ki4 kib4")
+        self.expect(a, "441")
+        self.send(b, "KICK #ki4 kia4")
+        self.expect(b, "442")
+        self.send(a, "KICK #nochan4 kib4")
+        self.expect(a, "403")
+        self.send(a, "KICK #ki4")
+        self.expect(a, "461")
+
+
+class TestPrivmsg(ChannelTestCase):
+    """PRIVMSG / NOTICE (PR #48)"""
+    title = "Messages: PRIVMSG / NOTICE"
+
+    def test_privmsg_to_nick(self):
+        """PRIVMSG nick: delivered with sender's prefix"""
+        a = self.register("pma1", user="ua")
+        b = self.register("pmb1")
+        self.send(a, "PRIVMSG pmb1 :hi there")
+        source, params = self.expect_msg(b, "PRIVMSG")
+        self.assertTrue(source.startswith("pma1!ua@"), "PRIVMSG source %r" % source)
+        self.assertEqual(params, ["pmb1", "hi there"])
+
+    def test_privmsg_to_channel(self):
+        """PRIVMSG #chan: every other member, not the sender"""
+        a, b, c = self.channel("#pm2", "pma2", "pmb2", "pmc2")
+        self.send(a, "PRIVMSG #pm2 :hello all")
+        for sock in (b, c):
+            self.assertEqual(self.expect_msg(sock, "PRIVMSG")[1], ["#pm2", "hello all"])
+        self.expect_none(a, "PRIVMSG")
+
+    def test_privmsg_several_targets(self):
+        """PRIVMSG a,b reaches both"""
+        a = self.register("pma3")
+        b = self.register("pmb3")
+        c = self.register("pmc3")
+        self.send(a, "PRIVMSG pmb3,pmc3 :both")
+        self.expect_msg(b, "PRIVMSG")
+        self.expect_msg(c, "PRIVMSG")
+
+    def test_privmsg_errors(self):
+        """PRIVMSG errors: 401, 403, 404, 411, 412"""
+        self.channel("#pm4", "pma4")
+        b = self.register("pmb4")
+        for line, code in (("PRIVMSG nobody4 :hi", "401"), ("PRIVMSG #nochan4 :hi", "403"),
+                           ("PRIVMSG #pm4 :hi", "404"), ("PRIVMSG", "411"),
+                           ("PRIVMSG pma4", "412"), ("PRIVMSG pma4 :", "412")):
+            with self.subTest(line=line):
+                self.send(b, line)
+                self.expect(b, code)
+
+    def test_notice_delivered(self):
+        """NOTICE to nick and to channel is delivered"""
+        a, b = self.channel("#pm5", "pma5", "pmb5")
+        self.send(a, "NOTICE pmb5 :direct")
+        self.assertEqual(self.expect_msg(b, "NOTICE")[1], ["pmb5", "direct"])
+        self.send(a, "NOTICE #pm5 :to channel")
+        self.assertEqual(self.expect_msg(b, "NOTICE")[1], ["#pm5", "to channel"])
+
+    def test_notice_errors_are_silent(self):
+        """NOTICE that cannot be delivered: no reply"""
+        self.channel("#pm6", "pma6")
+        b = self.register("pmb6")
+        for line in ("NOTICE #nochan6 :x", "NOTICE #pm6 :not a member", "NOTICE pmb6"):
+            with self.subTest(line=line):
+                self.send(b, line)
+                self.assert_no_reply(b)
+
+
+# --- Review requests: these fail until the PR is fixed --------------------
+
+class TestChannelModeReview(ChannelTestCase):
+    """asked in the review of #44"""
+    title = "Channels: MODE (review)"
+
+    def test_user_mode_not_channel_error(self):
+        """MODE <own nick> +i: no 403"""
+        # irssi / HexChat send this right after connecting.
+        a = self.register("mra1")
+        self.send(a, "MODE mra1 +i")
+        self.expect_none(a, "403")
+
+    def test_long_key_does_not_crash(self):
+        """long +k key, then MODE query: server survives"""
+        # Before the fix, the 324 reply grows past 512 bytes and handleMode
+        # throws, which stops the server. Keep this test last in the class.
+        a = self.register("mra2")
+        self.send(a, "JOIN #mrk")
+        # Longest key the MODE broadcast still fits: depends on our prefix.
+        prefix = ":%s MODE #mrk +k " % self.expect_msg(a, "JOIN")[0]
+        b, = self.channel("#mrk", "ninechars")
+        self.send(a, "MODE #mrk +k " + "k" * (MAX_LINE - 2 - len(prefix)),
+                  "MODE #mrk +l 18446744073709551615")
+        self.drain(a, b)
+        self.send(b, "MODE #mrk")
+        self.expect(b, "324")      # also checks it fits in 512 bytes
+        self.assert_server_alive()
+
+
+class TestInviteReview(ChannelTestCase):
+    """asked in the review of #45"""
+    title = "Channels: INVITE (review)"
+
+    def test_long_channel_name_does_not_crash(self):
+        """INVITE to a 480-char channel: error, server survives"""
+        # Before the fix, the INVITE line grows past 512 bytes and
+        # handleInvite throws, which stops the server.
+        a = self.register("ira1")
+        self.register("irb1")
+        self.send(a, "INVITE irb1 #" + "x" * 480)
+        raw = self.read_line(a, TIMEOUT)
+        self.assertIsNotNone(raw, "no reply (did the server stop?)")
+        self.assertIn(self.parse(raw)[0], ("403", "476"), "expected 403 or 476")
+        self.assert_server_alive()
+
+
+class TestPrivmsgReview(ChannelTestCase):
+    """asked in the review of #48"""
+    title = "Messages (review)"
+
+    def test_no_such_nick_text(self):
+        """401 text is "No such nick/channel" (RFC 2812)"""
+        a = self.register("pra1")
+        self.send(a, "PRIVMSG nobody :hi")
+        self.assertEqual(self.expect(a, "401")[-1], "No such nick/channel")
+
+    def test_recipient_nick_as_registered(self):
+        """PRIVMSG BOB reaches bob as "PRIVMSG bob" """
+        a = self.register("pra2")
+        b = self.register("prb2")
+        self.send(a, "PRIVMSG PRB2 :hi")
+        self.assertEqual(self.expect_msg(b, "PRIVMSG")[1][0], "prb2")
+
+
 class TestShutdown(unittest.TestCase):
     """SIGINT exits 0 and frees everything"""
     title = "Shutdown"
@@ -989,7 +1608,10 @@ class TestShutdown(unittest.TestCase):
 
 # Display order.
 TEST_CLASSES = [TestArguments, TestConnections, TestInputBuffering, TestLineLimit,
-                TestRegistration, TestRegistrationReview, TestShutdown]
+                TestRegistration, TestRegistrationReview,
+                TestJoinPart, TestChannelMode, TestInvite, TestTopic, TestKick, TestPrivmsg,
+                TestChannelModeReview, TestInviteReview, TestPrivmsgReview,
+                TestShutdown]
 
 
 # ===========================================================================
