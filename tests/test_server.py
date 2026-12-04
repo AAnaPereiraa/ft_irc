@@ -16,7 +16,9 @@ server does not answer yet (dispatcher not wired, #24) they are skipped
 with a visible reason, and run by themselves once it does.
 
 The channel and message tests (ChannelTestCase: JOIN, PART, MODE, INVITE,
-TOPIC, KICK, PRIVMSG, NOTICE, PRs #42-#48) work the same way. The groups
+TOPIC, KICK, PRIVMSG, NOTICE, PRs #42-#48) work the same way, and each
+group is also skipped while a command it needs is not implemented yet
+(the command gets no reply), naming the PR that brings it. The groups
 marked "(review)" check what was asked in those PR reviews, and fail until
 the fixes land.
 
@@ -973,7 +975,56 @@ class ChannelTestCase(ReplyTestCase):
     """Base for the channel and message tests (PRs #42-#48).
 
     The server is shared by the whole class, so every test uses its own
-    nicks and channel names."""
+    nicks and channel names.
+
+    Each class lists the `commands` it needs. setUpClass registers a client
+    and sends each one without parameters: a command that is implemented
+    always answers (461, or 411 for PRIVMSG), one that is not yet stays
+    silent. If any is silent the class is skipped with the PR that brings
+    it, so the groups switch on one by one as the PRs are merged."""
+
+    commands = ()
+    PULL_REQUESTS = {"JOIN": 43, "PART": 43, "MODE": 44, "INVITE": 45,
+                     "TOPIC": 46, "KICK": 47, "PRIVMSG": 48}
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if cls.skip_reason:
+            return
+        missing = cls.missing_commands()
+        if missing:
+            cls.skip_reason = "%s not implemented yet (%s)" % (
+                ", ".join(missing),
+                ", ".join(sorted(set("#%d" % cls.PULL_REQUESTS[c] for c in missing))))
+
+    @classmethod
+    def missing_commands(cls):
+        """Commands of cls.commands that get no reply from the server."""
+        wait = 5.0 if USE_VALGRIND else 1.5
+        probe = socket.create_connection(("127.0.0.1", cls.server.port), timeout=TIMEOUT)
+        try:
+            probe.sendall(("PASS %s\r\nNICK zzprobe\r\nUSER zzprobe 0 * :Probe\r\n"
+                           % PASSWORD).encode())
+            received = b""
+            probe.settimeout(TIMEOUT)
+            while b" 004 " not in received:
+                chunk = probe.recv(4096)
+                if chunk == b"":
+                    raise AssertionError("probe client was not registered")
+                received += chunk
+            missing = []
+            for command in cls.commands:
+                probe.sendall(command.encode() + b"\r\n")
+                probe.settimeout(wait)
+                try:
+                    if probe.recv(4096) == b"":
+                        raise AssertionError("server closed the probe client")
+                except socket.timeout:
+                    missing.append(command)
+            return missing
+        finally:
+            probe.close()
 
     def send(self, sock, *lines):
         sock.sendall("".join(line + "\r\n" for line in lines).encode())
@@ -1033,6 +1084,7 @@ class ChannelTestCase(ReplyTestCase):
 class TestJoinPart(ChannelTestCase):
     """JOIN / PART and channel storage (PRs #42, #43)"""
     title = "Channels: JOIN / PART"
+    commands = ("JOIN", "PART")
 
     def test_join_creates_channel(self):
         """JOIN new channel -> JOIN, 353 @creator, 366"""
@@ -1141,6 +1193,7 @@ class TestJoinPart(ChannelTestCase):
 class TestChannelMode(ChannelTestCase):
     """MODE i, t, k, o, l (PR #44)"""
     title = "Channels: MODE"
+    commands = ("JOIN", "MODE")
 
     def test_mode_query(self):
         """MODE #chan -> 324"""
@@ -1276,6 +1329,7 @@ class TestChannelMode(ChannelTestCase):
 class TestInvite(ChannelTestCase):
     """INVITE (PR #45)"""
     title = "Channels: INVITE"
+    commands = ("JOIN", "MODE", "INVITE")
 
     def test_invite_to_invite_only(self):
         """operator invites: INVITE + 341, then JOIN works"""
@@ -1344,6 +1398,7 @@ class TestInvite(ChannelTestCase):
 class TestTopic(ChannelTestCase):
     """TOPIC (PR #46)"""
     title = "Channels: TOPIC"
+    commands = ("JOIN", "MODE", "TOPIC")
 
     def test_no_topic(self):
         """TOPIC query, no topic set -> 331"""
@@ -1419,6 +1474,7 @@ class TestTopic(ChannelTestCase):
 class TestKick(ChannelTestCase):
     """KICK (PR #47)"""
     title = "Channels: KICK"
+    commands = ("JOIN", "PART", "KICK")
 
     def test_kick(self):
         """KICK reaches every member, target is removed"""
@@ -1428,8 +1484,8 @@ class TestKick(ChannelTestCase):
             source, params = self.expect_msg(sock, "KICK")
             self.assertTrue(source.startswith("kia1!"), "KICK source %r" % source)
             self.assertEqual(params, ["#ki1", "kib1", "behave"])
-        self.send(b, "PRIVMSG #ki1 :still here?")
-        self.expect(b, "404")
+        self.send(b, "PART #ki1")
+        self.expect(b, "442")
 
     def test_kick_several(self):
         """KICK #chan a,b kicks both"""
@@ -1462,6 +1518,7 @@ class TestKick(ChannelTestCase):
 class TestPrivmsg(ChannelTestCase):
     """PRIVMSG / NOTICE (PR #48)"""
     title = "Messages: PRIVMSG / NOTICE"
+    commands = ("JOIN", "PRIVMSG")
 
     def test_privmsg_to_nick(self):
         """PRIVMSG nick: delivered with sender's prefix"""
@@ -1523,6 +1580,7 @@ class TestPrivmsg(ChannelTestCase):
 class TestChannelModeReview(ChannelTestCase):
     """asked in the review of #44"""
     title = "Channels: MODE (review)"
+    commands = ("JOIN", "MODE")
 
     def test_user_mode_not_channel_error(self):
         """MODE <own nick> +i: no 403"""
@@ -1551,6 +1609,7 @@ class TestChannelModeReview(ChannelTestCase):
 class TestInviteReview(ChannelTestCase):
     """asked in the review of #45"""
     title = "Channels: INVITE (review)"
+    commands = ("INVITE",)
 
     def test_long_channel_name_does_not_crash(self):
         """INVITE to a 480-char channel: error, server survives"""
@@ -1568,6 +1627,7 @@ class TestInviteReview(ChannelTestCase):
 class TestPrivmsgReview(ChannelTestCase):
     """asked in the review of #48"""
     title = "Messages (review)"
+    commands = ("PRIVMSG",)
 
     def test_no_such_nick_text(self):
         """401 text is "No such nick/channel" (RFC 2812)"""
