@@ -858,8 +858,15 @@ bool ChannelHandler::handleInvite(Server &server, Client &client, const Command 
         return (false);
     }
 
-    const bool validChannelTarget = isValidJoinTarget(channelName);
-    Channel *channel = validChannelTarget ? server.findChannelByName(channelName) : NULL;
+    if (!isValidJoinTarget(channelName))
+    {
+        const std::string replyTarget = safeReplyTarget(channelName, 50);
+        server.sendToClient(client, Reply::numeric(
+            serverName, client, "476", replyTarget, "Bad Channel Mask"));
+        return (false);
+    }
+
+    Channel *channel = server.findChannelByName(channelName);
 
     if (channel != NULL)
     {
@@ -911,7 +918,16 @@ bool ChannelHandler::handleInvite(Server &server, Client &client, const Command 
     const std::string invitingReply = ":" + serverName + " 341 " + client.getNickname() + " " + target->getNickname() + " " + inviteChannelName;
 
     if (inviteLine.size() > MAX_LINE_LEN - 2 || invitingReply.size() > MAX_LINE_LEN - 2)
-        throw std::length_error("handleInvite: INVITE line is too long");
+    {
+        const std::string error = Reply::numeric(
+            serverName, client, "461", "INVITE", "INVITE reply is too long");
+
+        if (error.size() <= MAX_LINE_LEN - 2)
+            server.sendToClient(client, error);
+        else
+            std::cerr << "handleInvite: error reply is too long" << std::endl;
+        return (false);
+    }
 
     if (channel != NULL)
         channel->addInvitation(*target);
