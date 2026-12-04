@@ -76,6 +76,22 @@ static std::string buildModeQueryLine(Client &client, const Channel &channel, co
     return (":" + serverName + " 324 " + client.getNickname() + " " + channel.getName() + " " + modes + parameters);
 }
 
+static std::string safeReplyTarget(const std::string &target, std::size_t maxLen)
+{
+    if (target.empty() || target.size() > maxLen || target[0] == ':')
+        return ("*");
+
+    for (std::size_t i = 0; i < target.size(); ++i)
+    {
+        unsigned char c = static_cast<unsigned char>(target[i]);
+
+        if (c <= 32 || c == 127)
+            return ("*");
+    }
+
+    return (target);
+}
+
 std::vector<std::string> ChannelHandler::splitCommaSeparated(const std::string &value)
 {
     std::vector<std::string> items;
@@ -251,22 +267,7 @@ bool ChannelHandler::handlePart(Server &server, Client &client, const Command &c
 
         if (channel == NULL)
         {
-            std::string replyTarget = targets[i];
-            bool safeTarget = !replyTarget.empty() && replyTarget.size() <= 50;
-
-            if (safeTarget && replyTarget[0] == ':')
-                safeTarget = false;
-
-            for (std::size_t j = 0; safeTarget && j < replyTarget.size(); ++j)
-            {
-                unsigned char c = static_cast<unsigned char>(replyTarget[j]);
-                if (c <= 32 || c == 127)
-                    safeTarget = false;
-            }
-
-            if (!safeTarget)
-                replyTarget = "*";
-
+            const std::string replyTarget = safeReplyTarget(targets[i], 50);
             server.sendToClient(client, Reply::numeric(serverName, client, "403", replyTarget, "No such channel"));
             continue;
         }
@@ -456,23 +457,7 @@ bool ChannelHandler::handleJoin(Server &server, Client &client, const Command &c
         // Reject invalid channel names safely.
         if (!isValidJoinTarget(target))
         {
-            std::string replyTarget = target;
-            bool safeReplyTarget = !replyTarget.empty() && replyTarget.size() <= 50;
-
-            if (safeReplyTarget && replyTarget[0] == ':')
-                safeReplyTarget = false;
-
-            for (std::size_t j = 0; safeReplyTarget && j < replyTarget.size(); ++j)
-            {
-                unsigned char c = static_cast<unsigned char>(replyTarget[j]);
-
-                if (c <= 32 || c == 127)
-                    safeReplyTarget = false;
-            }
-
-            if (!safeReplyTarget)
-                replyTarget = "*";
-
+            const std::string replyTarget = safeReplyTarget(target, 50);
             server.sendToClient(client, Reply::numeric(serverName, client, "476", replyTarget, "Bad Channel Mask"));
             continue;
         }
