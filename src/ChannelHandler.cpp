@@ -10,6 +10,7 @@
 #include <new>
 #include <limits>
 #include <sstream>
+#include <iostream>
 
 // RFC 2811, section 4.2.9 defines the channel user limit.
 // Parse +l as a positive decimal value and reject overflow.
@@ -74,6 +75,22 @@ static std::string buildModeQueryLine(Client &client, const Channel &channel, co
     }
 
     return (":" + serverName + " 324 " + client.getNickname() + " " + channel.getName() + " " + modes + parameters);
+}
+
+static std::string safeReplyTarget(const std::string &target, std::size_t maxLen)
+{
+    if (target.empty() || target.size() > maxLen || target[0] == ':')
+        return ("*");
+
+    for (std::size_t i = 0; i < target.size(); ++i)
+    {
+        unsigned char c = static_cast<unsigned char>(target[i]);
+
+        if (c <= 32 || c == 127)
+            return ("*");
+    }
+
+    return (target);
 }
 
 std::vector<std::string> ChannelHandler::splitCommaSeparated(const std::string &value)
@@ -251,22 +268,7 @@ bool ChannelHandler::handlePart(Server &server, Client &client, const Command &c
 
         if (channel == NULL)
         {
-            std::string replyTarget = targets[i];
-            bool safeTarget = !replyTarget.empty() && replyTarget.size() <= 50;
-
-            if (safeTarget && replyTarget[0] == ':')
-                safeTarget = false;
-
-            for (std::size_t j = 0; safeTarget && j < replyTarget.size(); ++j)
-            {
-                unsigned char c = static_cast<unsigned char>(replyTarget[j]);
-                if (c <= 32 || c == 127)
-                    safeTarget = false;
-            }
-
-            if (!safeTarget)
-                replyTarget = "*";
-
+            const std::string replyTarget = safeReplyTarget(targets[i], 50);
             server.sendToClient(client, Reply::numeric(serverName, client, "403", replyTarget, "No such channel"));
             continue;
         }
@@ -456,23 +458,7 @@ bool ChannelHandler::handleJoin(Server &server, Client &client, const Command &c
         // Reject invalid channel names safely.
         if (!isValidJoinTarget(target))
         {
-            std::string replyTarget = target;
-            bool safeReplyTarget = !replyTarget.empty() && replyTarget.size() <= 50;
-
-            if (safeReplyTarget && replyTarget[0] == ':')
-                safeReplyTarget = false;
-
-            for (std::size_t j = 0; safeReplyTarget && j < replyTarget.size(); ++j)
-            {
-                unsigned char c = static_cast<unsigned char>(replyTarget[j]);
-
-                if (c <= 32 || c == 127)
-                    safeReplyTarget = false;
-            }
-
-            if (!safeReplyTarget)
-                replyTarget = "*";
-
+            const std::string replyTarget = safeReplyTarget(target, 50);
             server.sendToClient(client, Reply::numeric(serverName, client, "476", replyTarget, "Bad Channel Mask"));
             continue;
         }
@@ -588,26 +574,16 @@ bool ChannelHandler::handleMode(Server &server, Client &client, const Command &c
         return (false);
 
     const std::vector<std::string> &params = command.getParams();
+    if (server.findClientByNick(params[0]) == &client)
+    {
+        std::cerr << "MODE: user modes are not supported" << std::endl;
+        return (false);
+    }
     Channel *channel = server.findChannelByName(params[0]);
 
     if (channel == NULL)
     {
-        std::string replyTarget = params[0];
-        bool safeTarget = !replyTarget.empty() && replyTarget.size() <= 50;
-
-        if (safeTarget && replyTarget[0] == ':')
-            safeTarget = false;
-
-        for (std::string::size_type i = 0; safeTarget && i < replyTarget.size(); ++i)
-        {
-            unsigned char c = static_cast<unsigned char>(replyTarget[i]);
-            if (c <= 32 || c == 127)
-                safeTarget = false;
-        }
-
-        if (!safeTarget)
-            replyTarget = "*";
-
+        const std::string replyTarget = safeReplyTarget(params[0], 50);
         server.sendToClient(client, Reply::numeric(serverName, client, "403", replyTarget, "No such channel"));
         return (false);
     }
@@ -618,7 +594,16 @@ bool ChannelHandler::handleMode(Server &server, Client &client, const Command &c
         const std::string line = buildModeQueryLine(client, *channel, serverName);
 
         if (line.size() > MAX_LINE_LEN - 2)
-            throw std::length_error("handleMode: mode query reply is too long");
+        {
+            const std::string error = Reply::numeric(
+                serverName, client, "461", "MODE", "Mode query reply is too long");
+
+            if (error.size() <= MAX_LINE_LEN - 2)
+                server.sendToClient(client, error);
+            else
+                std::cerr << "handleMode: error reply is too long" << std::endl;
+            return (false);
+        }
 
         server.sendToClient(client, line);
         return (true);
@@ -724,7 +709,8 @@ bool ChannelHandler::handleMode(Server &server, Client &client, const Command &c
 
         if (mode == 'k')
         {
-            bool validKey = !argument.empty();
+            const std::size_t maxKeyLength = 23;
+            bool validKey = !argument.empty() && (sign != '+' || argument.size() <= maxKeyLength);
 
             for (std::string::size_type j = 0; validKey && j < argument.size(); ++j)
             {
@@ -872,8 +858,15 @@ bool ChannelHandler::handleInvite(Server &server, Client &client, const Command 
         return (false);
     }
 
-    const bool validChannelTarget = isValidJoinTarget(channelName);
-    Channel *channel = validChannelTarget ? server.findChannelByName(channelName) : NULL;
+    if (!isValidJoinTarget(channelName))
+    {
+        const std::string replyTarget = safeReplyTarget(channelName, 50);
+        server.sendToClient(client, Reply::numeric(
+            serverName, client, "476", replyTarget, "Bad Channel Mask"));
+        return (false);
+    }
+
+    Channel *channel = server.findChannelByName(channelName);
 
     if (channel != NULL)
     {
@@ -925,7 +918,16 @@ bool ChannelHandler::handleInvite(Server &server, Client &client, const Command 
     const std::string invitingReply = ":" + serverName + " 341 " + client.getNickname() + " " + target->getNickname() + " " + inviteChannelName;
 
     if (inviteLine.size() > MAX_LINE_LEN - 2 || invitingReply.size() > MAX_LINE_LEN - 2)
-        throw std::length_error("handleInvite: INVITE line is too long");
+    {
+        const std::string error = Reply::numeric(
+            serverName, client, "461", "INVITE", "INVITE reply is too long");
+
+        if (error.size() <= MAX_LINE_LEN - 2)
+            server.sendToClient(client, error);
+        else
+            std::cerr << "handleInvite: error reply is too long" << std::endl;
+        return (false);
+    }
 
     if (channel != NULL)
         channel->addInvitation(*target);
