@@ -57,6 +57,9 @@ class ChannelHandler
 
         // Invites a user to a channel and records the invitation for JOIN.
         static bool handleInvite(Server &server, Client &client, const Command &command, const std::string &serverName);
+
+        // Handles TOPIC queries and updates.
+        static bool handleTopic(Server &server, Client &client, const Command &command, const std::string &serverName);
 };
 
 #endif
