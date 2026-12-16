@@ -19,6 +19,8 @@ The registration tests (ReplyTestCase) read the numeric replies. While the
 server does not answer yet (dispatcher not wired, #24) they are skipped
 with a visible reason, and run by themselves once it does.
 
+PING/PONG tests check responses, validation and line limits after dispatch.
+
 The channel and message tests (ChannelTestCase: JOIN, PART, MODE, INVITE,
 TOPIC, KICK, PRIVMSG, NOTICE, PRs #42-#48, and the QUIT sent to channel
 members when a client disconnects, PR #53) work the same way, and each
@@ -943,6 +945,120 @@ class TestRegistration(ReplyTestCase):
         s = self.register("mona")
         s.sendall(b"NOTICE nobody :hi\r\n")
         self.assert_no_reply(s)
+
+
+class TestPingPong(ReplyTestCase):
+    """PING and PONG received by the server (#54)"""
+    title = "PING / PONG"
+
+    def test_ping_before_and_after_registration(self):
+        """PING echoes the token before and after registration"""
+        unregistered = self.connect()
+        unregistered.sendall(b"PING :before registration\r\n")
+        self.assertEqual(self.read_line(unregistered, TIMEOUT),
+                         b":ircserv PONG ircserv :before registration\r\n")
+
+        registered = self.register("pinger")
+        registered.sendall(b"ping token\r\n")
+        self.assertEqual(self.read_line(registered, TIMEOUT),
+                         b":ircserv PONG ircserv :token\r\n")
+
+    def test_missing_and_empty_origin(self):
+        """PING and PONG without an origin return 409"""
+        s = self.connect()
+        for line in (b"PING", b"PING :", b"PONG", b"PONG :"):
+            with self.subTest(line=line):
+                s.sendall(line + b"\r\n")
+                self.assertEqual(self.read_line(s, TIMEOUT),
+                                 b":ircserv 409 * :No origin specified\r\n")
+
+    def test_pong_is_silent(self):
+        """valid PONG receives no reply and leaves the connection usable"""
+        s = self.register("ponger")
+        s.sendall(b"PONG :token\r\nPONG token IRCserv\r\nPING :still here\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT),
+                         b":ircserv PONG ircserv :still here\r\n")
+        self.assertIsNone(self.read_line(s, QUIET), "unexpected PONG reply")
+
+    def test_optional_local_destination(self):
+        """local server destination is matched case-insensitively"""
+        s = self.connect()
+        s.sendall(b"PING token IRCSERV\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT),
+                         b":ircserv PONG ircserv :token\r\n")
+        s.sendall(b"PONG token IrCsErV\r\nPING :after pong\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT),
+                         b":ircserv PONG ircserv :after pong\r\n")
+
+    def test_unknown_destination(self):
+        """PING and PONG with an unknown destination return 402"""
+        s = self.connect()
+        for command in (b"PING", b"PONG"):
+            with self.subTest(command=command):
+                s.sendall(command + b" token other.example\r\n")
+                self.assertEqual(self.read_line(s, TIMEOUT),
+                                 b":ircserv 402 * other.example :No such server\r\n")
+
+    def test_invalid_destination_is_safe(self):
+        """empty, malformed and overlong destinations get a safe 402"""
+        s = self.connect()
+        for target in (b":", b":bad server", b"::bad", b"x" * 490):
+            with self.subTest(target=target):
+                s.sendall(b"PING token " + target + b"\r\n")
+                self.assertEqual(self.read_line(s, TIMEOUT),
+                                 b":ircserv 402 * * :No such server\r\n")
+
+    def test_too_many_parameters(self):
+        """extra parameters return 400 for both commands"""
+        s = self.connect()
+        for command in (b"PING", b"PONG"):
+            with self.subTest(command=command):
+                s.sendall(command + b" a b c\r\n")
+                self.assertEqual(self.read_line(s, TIMEOUT),
+                                 b":ircserv 400 * " + command + b" :Too many parameters\r\n")
+
+    def test_pong_line_limit(self):
+        """largest fitting token is echoed; the next byte gets an error"""
+        s = self.connect()
+        prefix = b":ircserv PONG ircserv :"
+        token = b"x" * (MAX_LINE - 2 - len(prefix))
+        s.sendall(b"PING :" + token + b"\r\n")
+        raw = self.read_line(s, TIMEOUT)
+        self.assertEqual(raw, prefix + token + b"\r\n")
+        self.assertEqual(len(raw), MAX_LINE)
+
+        s.sendall(b"PING :" + token + b"x\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT),
+                         b":ircserv 400 * PING :Response too long\r\n")
+        s.sendall(b"PING :after limit\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT),
+                         b":ircserv PONG ircserv :after limit\r\n")
+
+    def test_fragmented_and_pipelined_commands(self):
+        """fragmented PING and pipelined PING/PONG preserve reply order"""
+        s = self.connect()
+        self.send_in_pieces(s, b"PI", b"NG :fragmented\r", b"\n")
+        self.assertEqual(self.read_line(s, TIMEOUT),
+                         b":ircserv PONG ircserv :fragmented\r\n")
+
+        s.sendall(b"PING :one\r\nPONG :silent\r\nPING :two\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT),
+                         b":ircserv PONG ircserv :one\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT),
+                         b":ircserv PONG ircserv :two\r\n")
+        self.assertIsNone(self.read_line(s, QUIET), "unexpected extra reply")
+
+    def test_ping_only_replies_to_sender(self):
+        """PING does not send anything to an unrelated client"""
+        sender = self.register("pingone")
+        other = self.register("pingtwo")
+        sender.sendall(b"PING :sender\r\n")
+        self.assertEqual(self.read_line(sender, TIMEOUT),
+                         b":ircserv PONG ircserv :sender\r\n")
+        self.assertIsNone(self.read_line(other, QUIET), "unexpected broadcast")
+        other.sendall(b"PING :other\r\n")
+        self.assertEqual(self.read_line(other, TIMEOUT),
+                         b":ircserv PONG ircserv :other\r\n")
 
 
 class TestParseErrors(ReplyTestCase):
@@ -1933,7 +2049,7 @@ class TestShutdown(unittest.TestCase):
 
 # Display order.
 TEST_CLASSES = [TestArguments, TestConnections, TestInputBuffering, TestLineLimit,
-                TestRegistration, TestParseErrors, TestRegistrationReview,
+                TestRegistration, TestPingPong, TestParseErrors, TestRegistrationReview,
                 TestJoinPart, TestChannelMode, TestInvite, TestTopic, TestKick, TestPrivmsg,
                 TestQuitOnDisconnect, TestFragmentedInput,
                 TestChannelModeReview, TestInviteReview, TestPrivmsgReview,
