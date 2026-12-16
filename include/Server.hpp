@@ -38,6 +38,7 @@ class Server
 
 		void	acceptClients();
 		bool	readFromClient(size_t index);
+		void	notifyDisconnect(Client &departing);
 		void	disconnectClient(size_t index);
 		void	handleLine(Client &client, const std::string &line);
 
