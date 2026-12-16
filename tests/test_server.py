@@ -936,6 +936,28 @@ class TestRegistration(ReplyTestCase):
         self.assert_no_reply(s)
 
 
+class TestParseErrors(ReplyTestCase):
+    """lines the parser rejects (#24)"""
+    title = "Parse errors"
+
+    def test_line_too_long(self):
+        """511 chars + '\\n' -> 417, connection kept"""
+        # 511 + "\r\n" would be 513 bytes and close the connection (Line
+        # limit), so only a bare '\n' can bring a too-long line this far.
+        s = self.register("ptl")
+        s.sendall(b"PRIVMSG ptl :" + b"x" * (MAX_LINE - 1 - len("PRIVMSG ptl :")) + b"\n")
+        self.assertEqual(self.expect(s, "417")[0], "ptl")
+        self.assert_still_open(s)
+
+    def test_malformed_line_ignored(self):
+        """malformed line (prefix only) -> no reply, connection kept"""
+        s = self.register("pmf")
+        s.sendall(b":onlyaprefix\r\n")
+        raw = self.read_line(s, QUIET)
+        self.assertIsNone(raw, "unexpected reply %r" % raw)
+        self.assert_still_open(s)
+
+
 class TestRegistrationReview(ReplyTestCase):
     """agreed in the reviews of #37 and #38"""
     title = "Registration (review)"
@@ -1720,7 +1742,7 @@ class TestShutdown(unittest.TestCase):
 
 # Display order.
 TEST_CLASSES = [TestArguments, TestConnections, TestInputBuffering, TestLineLimit,
-                TestRegistration, TestRegistrationReview,
+                TestRegistration, TestParseErrors, TestRegistrationReview,
                 TestJoinPart, TestChannelMode, TestInvite, TestTopic, TestKick, TestPrivmsg,
                 TestQuitOnDisconnect,
                 TestChannelModeReview, TestInviteReview, TestPrivmsgReview,

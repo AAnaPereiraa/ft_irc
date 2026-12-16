@@ -19,6 +19,11 @@ class Server
 		std::string				_password;
 		int						_listenFd;	// -1 while no socket is open
 
+		// Shown in replies: the prefix of every numeric, and 002-004.
+		std::string				_serverName;
+		std::string				_version;
+		std::string				_creationDate;	// set when the Server is built
+
 		// The single poll set: index 0 is the listening socket,
 		// every other entry is a client socket.
 		std::vector<pollfd>		_pollFds;

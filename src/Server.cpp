@@ -1,6 +1,8 @@
 #include "Server.hpp"
 #include "Client.hpp"
 #include "Command.hpp"
+#include "Dispatcher.hpp"
+#include "Reply.hpp"
 #include "Channel.hpp"
 
 #include <sys/socket.h>
@@ -16,6 +18,7 @@
 #include <memory>
 #include <utility>
 #include <set>
+#include <ctime>
 
 // ---------------------------------------------------------------------------
 // Signals
@@ -62,8 +65,21 @@ static void installSignalHandlers()
 // Construction / destruction
 // ---------------------------------------------------------------------------
 
+// Start time in UTC, for 003 RPL_CREATED.
+static std::string currentDate()
+{
+	char		buffer[64];
+	std::time_t	now = std::time(NULL);
+	std::tm		*utc = std::gmtime(&now);
+
+	if (utc == NULL || std::strftime(buffer, sizeof(buffer), "%a %b %d %Y at %H:%M:%S UTC", utc) == 0)
+		return "unknown";
+	return buffer;
+}
+
 Server::Server(int port, const std::string &password)
-	: _port(port), _password(password), _listenFd(-1)
+	: _port(port), _password(password), _listenFd(-1),
+	  _serverName("ircserv"), _version("ircserv-1.0"), _creationDate(currentDate())
 {}
 
 Server::~Server()
@@ -320,9 +336,9 @@ bool Server::readFromClient(size_t index)
 	std::string line;
 	while (client->extractLine(line))
 		handleLine(*client, line);
-	// TODO(command dispatch issue): once commands can disconnect a client
-	// (QUIT, failed PASS...), stop this loop and return false when that
-	// happens -- `client` would point to deleted memory.
+	// TODO(QUIT): no handler disconnects a client yet. Once QUIT does,
+	// stop this loop and return false when it happens -- `client` would
+	// point to deleted memory.
 
 	// 3. Whatever is left is an incomplete line, kept for the next recv().
 	//    A valid line is at most 512 bytes including "\r\n", so a leftover
@@ -347,16 +363,31 @@ void Server::handleLine(Client &client, const std::string &line)
 	Command					cmd;
 	Command::ParseStatus	status = Command::parse(line, cmd);
 
-	// TODO(command dispatch issue): send the matching numeric error
-	// (e.g. 417 ERR_INPUTTOOLONG) and execute the command.
+	// A line over 510 characters (+ CRLF) gets 417. RFC 2812 has no
+	// numeric for the other parse errors, so they are only logged.
+	if (status == Command::PARSE_LINE_TOO_LONG)
+	{
+		try
+		{
+			sendToClient(client, Reply::numeric(_serverName, client, "417", "", "Input line was too long"));
+		}
+		catch (const std::exception &e)
+		{
+			std::cerr << "[fd " << client.getFd() << "] 417 not sent: " << e.what() << std::endl;
+		}
+		return;
+	}
 	if (status != Command::PARSE_SUCCESS)
 	{
 		std::cout << "[fd " << client.getFd() << "] parse error (" << status
 				  << "): " << line << std::endl;
 		return;
 	}
-	std::cout << "[fd " << client.getFd() << "] command: " << cmd.getName()
-			  << " (" << cmd.getParams().size() << " params)" << std::endl;
+
+	// Runs the handler; every reply is queued with sendToClient() and sent
+	// when poll() reports POLLOUT. dispatch() catches handler exceptions.
+	bool accepted;
+	Dispatcher::dispatch(*this, client, cmd, _serverName, _version, _creationDate, accepted);
 }
 
 // Queues a message for a client and asks poll() to report when its socket
