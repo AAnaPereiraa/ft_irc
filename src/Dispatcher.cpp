@@ -8,21 +8,27 @@
 #include "MessageHandler.hpp"
 #include <exception>
 #include <iostream>
+#include <cctype>
+#include <vector>
 
 typedef bool (*CommandHandler)(Server &, Client &, const Command &, const std::string &);
 
 struct CommandEntry
 {
-    const char *name;
-    CommandHandler handler;
+    const char      *name;
+    CommandHandler  handler;
 };
+
+static bool handlePing(Server &server, Client &client, const Command &command, const std::string &serverName);
+
+static bool handlePong(Server &server, Client &client, const Command &command, const std::string &serverName);
 
 static const CommandEntry commands[] = {
     {"PASS", Registration::handlePass},
     {"NICK", Registration::handleNick},
     {"USER", Registration::handleUser},
-    {"PING", 0},
-    {"PONG", 0},
+    {"PING", handlePing},
+    {"PONG", handlePong},
     {"QUIT", 0},
     {"NOTICE", MessageHandler::handleNotice},
     {"JOIN", ChannelHandler::handleJoin},
@@ -33,6 +39,103 @@ static const CommandEntry commands[] = {
     {"TOPIC", ChannelHandler::handleTopic},
     {"MODE", ChannelHandler::handleMode}
 };
+
+static bool isLocalServer(const std::string &name, const std::string &serverName)
+{
+    if (name.size() != serverName.size())
+        return (false);
+
+    // Server names are compared without ASCII case sensitivity.
+    for (std::size_t i = 0; i < name.size(); ++i)
+    {
+        if (std::tolower(static_cast<unsigned char>(name[i])) != std::tolower(static_cast<unsigned char>(serverName[i])))
+            return (false);
+    }
+    return (true);
+}
+
+static void sendNoSuchServer(Server &server, Client &client, const std::string &name, const std::string &serverName)
+{
+    std::string target = name;
+
+    // Keep invalid targets from breaking the numeric reply format.
+    if (target.empty() || target[0] == ':')
+        target = "*";
+
+    for (std::size_t i = 0; i < target.size(); ++i)
+    {
+        unsigned char c = static_cast<unsigned char>(target[i]);
+
+        if (c <= 32 || c >= 127)
+            target = "*";
+    }
+
+    std::string reply = Reply::numeric(serverName, client, "402", target, "No such server");
+
+    // A long target must not make the error itself exceed 512 bytes.
+    if (reply.size() > MAX_LINE_LEN - 2)
+        reply = Reply::numeric(serverName, client, "402", "*", "No such server");
+
+    server.sendToClient(client, reply);
+}
+
+static bool validatePingPong(Server &server, Client &client, const Command &command, const std::string &serverName)
+{
+    const std::vector<std::string> &params = command.getParams();
+
+    // RFC 2812, sections 3.7.2 and 3.7.3: PING and PONG may
+    // return ERR_NOORIGIN (409) when the origin is missing.
+    if (params.empty() || params[0].empty())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "409", "", "No origin specified"));
+        return (false);
+    }
+
+    if (params.size() > 2)
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "400", command.getName(), "Too many parameters"));
+        return (false);
+    }
+
+    // RFC 2812 allows an optional destination server.
+    // We only support the local server; unknown destinations get 402.
+    if (params.size() == 2 && !isLocalServer(params[1], serverName))
+    {
+        sendNoSuchServer(server, client, params[1], serverName);
+        return (false);
+    }
+
+    return (true);
+}
+
+static bool handlePing(Server &server, Client &client, const Command &command, const std::string &serverName)
+{
+    if (!validatePingPong(server, client, command, serverName))
+        return (false);
+
+    // RFC 2812: reply to PING with PONG.
+    // Echoing the token also supports clients that use it to identify replies.
+    const std::string line = ":" + serverName + " PONG " + serverName + " :" + command.getParams()[0];
+
+    // RFC 2812, section 2.3: an IRC line must fit in 512 bytes,
+    // including the CRLF appended later by queueMessage().
+    // Do not truncate the token: the client must receive it unchanged.
+    if (line.size() > MAX_LINE_LEN - 2)
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "400", "PING", "Response too long"));
+        return (false);
+    }
+
+    server.sendToClient(client, line);
+    return (true);
+}
+
+static bool handlePong(Server &server, Client &client,
+    const Command &command, const std::string &serverName)
+{
+    // Server-initiated heartbeat is outside this project's scope.
+    return (validatePingPong(server, client, command, serverName));
+}
 
 static const CommandEntry *findCommand(const std::string &name)
 {
