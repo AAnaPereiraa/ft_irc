@@ -7,8 +7,12 @@ back, which class owns what, and how the team builds, tests and merges it.
 > Diagrams are Mermaid. They render on GitHub, and in VS Code with the
 > Markdown preview (`Ctrl+Shift+V`) or a Mermaid preview extension.
 >
-> **Status markers:** ✅ = in `main` today. 🚧 = planned or being built
-> (mostly Sami's part). Everything without a marker is in the code now.
+> **Status markers:** 🚧 = not in `main` yet (open issue or PR).
+> Everything without a marker is in the code now.
+>
+> **Last updated:** Dec 16, 2026, after #24 (dispatcher connected), the
+> channel commands (#42–#48), the QUIT notice (#53) and #57. Open: PING/PONG
+> (#54, PR #61), the QUIT command (#55), reference-client check (#28).
 
 **Interactive study page** (same content, styled diagrams, and playgrounds
 for the input and output buffers): https://claude.ai/artifact/8avPGiciZQNtPE3sZx4Wxj
@@ -30,12 +34,13 @@ anyone else)
 9. [The journey of one message, end to end](#9-the-journey-of-one-message-end-to-end)
 10. [Disconnecting a client](#10-disconnecting-a-client)
 11. [Shutdown: Ctrl-C to a clean exit](#11-shutdown-ctrl-c-to-a-clean-exit)
-12. [🚧 What comes next: registration, commands, channels](#12--what-comes-next-registration-commands-channels)
+12. [Commands: dispatcher, registration, channels](#12-commands-dispatcher-registration-channels)
 13. [Rules the code follows](#13-rules-the-code-follows)
 14. [Code map](#14-code-map)
 15. [Testing and CI](#15-testing-and-ci)
-16. [Team workflow: branches, PRs, reviews](#16-team-workflow-branches-prs-reviews)
-17. [Check yourself](#17-check-yourself)
+16. [Using a real client (irssi)](#16-using-a-real-client-irssi)
+17. [Team workflow: branches, PRs, reviews](#17-team-workflow-branches-prs-reviews)
+18. [Check yourself](#18-check-yourself)
 
 ---
 
@@ -62,7 +67,7 @@ flowchart LR
     P["poll() loop - Server::run"]
     CL["Client objects: in/out buffers"]
     CMD["Command::parse"]
-    H["🚧 dispatcher + handlers"]
+    H["Dispatcher + handlers"]
   end
   C1 --> S1
   C2 --> S2
@@ -79,10 +84,10 @@ The program has five phases:
 | Phase | What happens | Code |
 |---|---|---|
 | 1. Validate | Check `argv`: exactly a port and a password | `main()` |
-| 2. Construct | Store port and password, `_listenFd = -1` | `Server::Server()` |
+| 2. Construct | Store port and password, `_listenFd = -1`, server name, version, start date | `Server::Server()` |
 | 3. Listen | `socket` → `setsockopt` → `fcntl` → `bind` → `listen` | `initListeningSocket()` |
 | 4. **Loop** | `poll()`, then accept / read / write / disconnect | `run()` |
-| 5. Clean up | Close every fd, delete every `Client` | `Server::~Server()` |
+| 5. Clean up | Delete every `Channel`, close every fd, delete every `Client` | `Server::~Server()` |
 
 ```mermaid
 flowchart TD
@@ -93,7 +98,7 @@ flowchart TD
   F --> Y["main catch: print Error, return 1"]
   C --> D["run: install signal handlers"]
   D --> L{"g_running?"}
-  L -->|"yes"| P["poll - all fds, no timeout"]
+  L -->|"yes"| P["poll - all fds, wakes at least once a second"]
   P --> E["handle every fd with revents != 0"]
   E --> L
   L -->|"no: Ctrl-C"| S["print Shutting down"]
@@ -108,9 +113,10 @@ flowchart TD
 |---|---|---|---|
 | Listening fd | `Server` (`_listenFd`) | `initListeningSocket()` | `~Server()` via `closeListeningSocket()` |
 | Each client fd | `Server` | `accept()` in `acceptClients()` | `close()` in `disconnectClient()` or `~Server()` |
-| Each `Client` object | `Server` (`_clients` map) | `new Client(fd)` in `acceptClients()` | `delete` in `disconnectClient()` or `~Server()` |
+| Each `Client` object | `Server` (`_clients` map) | `new Client(fd, ip)` in `acceptClients()` | `delete` in `disconnectClient()` or `~Server()` |
 | Input / output bytes | each `Client` (`_inBuffer`, `_outBuffer`) | `recv()` / `queueMessage()` | `extractLine()` / `consumeOutput()` |
-| 🚧 Channels | `Server` (planned) | first `JOIN` | when empty |
+| Each `Channel` object | `Server` (`_channels` map, by name) | first `JOIN` (`createChannel()`) | when its last member leaves, or `~Server()` |
+| Channel membership | each `Channel`: **non-owning** `Client *` sets | `addMember()` | `removeMember()`; `disconnectClient()` removes the client from every channel **before** deleting it |
 
 Key design points:
 
@@ -119,9 +125,13 @@ Key design points:
 - **`Server` and `Client` cannot be copied.** Their copy constructor and
   `operator=` are declared `private` and never defined (the C++98 way to
   forbid copying). A copy would hold the same fd, so it would be closed twice.
-- **`explicit Client(int fd)`** stops the compiler from silently turning an
-  `int` into a temporary `Client` (for example when passing an fd to a
-  function that expects a `Client`).
+- **`Client(int fd, const std::string &hostname)`**: the hostname is the
+  client's IP address as text (`inet_ntoa()` in `acceptClients()`). It's used
+  in the `nick!user@host` prefix of every message the client sends.
+- **`Channel` can't be copied either**, and it never owns its members: the
+  sets hold pointers to `Client` objects owned by the `Server`. That's why a
+  client must be removed from every channel before it's deleted, otherwise
+  the channel would keep a dangling pointer.
 
 ### The two containers the loop works on
 
@@ -142,7 +152,7 @@ connection, by fd.
 | key (fd) | value |
 |---|---|
 | 4 | `Client(4)`: `_inBuffer = "NICK al"`, `_outBuffer = ""` |
-| 5 | `Client(5)`: `_inBuffer = ""`, `_outBuffer = "PONG x\r\n"` |
+| 5 | `Client(5)`: `_inBuffer = ""`, `_outBuffer = ":ircserv 001 ana :Welcome...\r\n"` |
 | 6 | `Client(6)` |
 
 - fds 0, 1 and 2 are stdin, stdout and stderr, so the listening socket is
@@ -203,12 +213,19 @@ If any call returns -1, `failListeningSocket("bind")` (for example):
 ```cpp
 while (g_running)
 {
-    poll(&_pollFds[0], _pollFds.size(), -1);   // sleep until something is ready
+    poll(&_pollFds[0], _pollFds.size(), POLL_TIMEOUT_MS);   // 1000 ms
     // walk _pollFds by index and react to each revents
 }
 ```
 
-- `-1` as the timeout means "no timeout": the server uses no CPU while idle.
+- `poll()` sleeps until an fd is ready, or **at most 1 second**. A timeout
+  returns 0 with every `revents` at 0, so the walk does nothing and
+  `g_running` is checked again. The server still uses no CPU while idle.
+- **Why not `-1` (no timeout)?** If Ctrl-C arrives after the
+  `while (g_running)` check but just before `poll()` starts sleeping, the
+  signal doesn't interrupt that `poll()`. With no timeout the server would
+  sleep forever. Waking once a second bounds that delay (#41). The usual fixes
+  (self-pipe, `ppoll`, `signalfd`) aren't allowed by the subject.
 - If `poll()` returns -1 with `errno == EINTR`, a signal interrupted it:
   `continue`, and `while (g_running)` notices Ctrl-C. Reading `errno` here is
   fine, because `poll()` isn't socket I/O.
@@ -288,8 +305,9 @@ current pass skips them.
 loop:
     fd = accept(listenFd)             -1 → backlog is empty, return
     fcntl(fd, F_SETFL, O_NONBLOCK)    fails → close(fd), try the next one
+    ip = inet_ntoa(addr.sin_addr)     the client's IP as text, for its prefix
     try:
-        client = new Client(fd)
+        client = new Client(fd, ip)
         _clients[fd] = client
         _pollFds.push_back({fd, POLLIN})
     catch (std::bad_alloc):           out of memory
@@ -359,12 +377,12 @@ two places:
 | Situation | What happens | Where |
 |---|---|---|
 | 512 or more bytes are buffered with no `'\n'` | the client is **disconnected** (protection against flooding the buffer) | `readFromClient()` |
-| a complete line is over 510 characters | `parse()` returns `PARSE_LINE_TOO_LONG`, and the line is **ignored** | `Command::parse()` |
+| a complete line is over 510 characters | `parse()` returns `PARSE_LINE_TOO_LONG`, the client gets **`417 Input line was too long`** and stays connected | `Command::parse()`, `handleLine()` |
 
-The second case happens when the start and the end of a long line arrive
-together in the same chunk. That's the policy agreed with Sami: overlong,
-malformed and over-parameterized lines are ignored, and a client is only
-dropped when its buffer floods.
+The second case only happens with a bare `\n` ending: 511 characters +
+`\n` is exactly 512 bytes, so it's extracted before the flood check. With
+`\r\n` the same line would be 513 bytes and trigger the first case. A client
+is only dropped when its buffer floods.
 
 `MAX_LINE_LEN = 512` is defined in `Server.hpp`.
 
@@ -410,9 +428,19 @@ after ` :` is one parameter.
 - `parse()` fills a temporary `Command` and only copies it into `out` on
   success, so `out` is never half-filled.
 
-Today `handleLine()` only prints the result (`[fd 4] command: NICK (1
-params)`, or a parse error). Sending replies and running the command is
-Sami's part 🚧 (section 12).
+What `handleLine()` does with the result:
+
+| `parse()` returns | `handleLine()` does |
+|---|---|
+| `PARSE_SUCCESS` | `Dispatcher::dispatch(...)` runs the command (section 12) |
+| `PARSE_LINE_TOO_LONG` | queues `417 ERR_INPUTTOOLONG` |
+| `PARSE_MALFORMED`, `PARSE_TOO_MANY_PARAMS` | only logs it: RFC 2812 has no numeric for these |
+
+```cpp
+// Server::handleLine, the end
+bool accepted;
+Dispatcher::dispatch(*this, client, cmd, _serverName, _version, _creationDate, accepted);
+```
 
 ---
 
@@ -433,8 +461,8 @@ sequenceDiagram
   participant C as Client
   participant S as Server
   participant K as Kernel
-  H->>S: sendToClient - client, "PONG x"
-  S->>C: queueMessage: _outBuffer += "PONG x\r\n"
+  H->>S: sendToClient - client, ":ircserv 001 ana ..."
+  S->>C: queueMessage: _outBuffer += whole line + "\r\n"
   S->>S: setPollOut - fd, true
   Note over S: nothing is sent yet
   S->>K: poll
@@ -451,7 +479,7 @@ sequenceDiagram
 
 | Function | Job |
 |---|---|
-| `Client::queueMessage(msg)` | Appends `msg + "\r\n"`. Callers never add `\r\n` themselves, so no reply can forget it. |
+| `Client::queueMessage(msg)` | Builds `msg + "\r\n"` in a temporary string, then appends it in **one** step. Callers never add `\r\n` themselves, so no reply can forget it. |
 | `Server::sendToClient(client, msg)` | Queues the message and turns `POLLOUT` on for that fd. |
 | `Server::flushClient(i)` | Called only after `POLLOUT`: one `send()`, then `consumeOutput(sent)`. `-1` → disconnect. Empty buffer → `POLLOUT` off. |
 | `Server::setPollOut(fd, on)` | Finds the fd's entry in `_pollFds` and adds or removes `POLLOUT` in `events`. |
@@ -464,6 +492,21 @@ immediately on every round with nothing to send: a busy loop at 100% CPU.
 other 5 must go out next, in the same order. Erasing everything would lose
 data, and erasing nothing would send the first 3 bytes twice.
 
+**Why `queueMessage()` builds the line first (#57):** it used to do
+`_outBuffer += msg` and then `_outBuffer += "\r\n"`. If memory ran out on the
+second append, the buffer ended with half a message and no `\r\n`, and the
+next reply would be glued to it. Building the full line in a temporary first
+means a failure leaves `_outBuffer` exactly as it was: all or nothing.
+
+**Broadcasts:** a channel message is queued once per member
+(`Channel::sendToOtherMembers()` calls `sendToClient()` for each), so each
+member's `POLLOUT` turns on and each gets its own copy at its own speed.
+
+**Slow clients:** a client that stops reading never blocks the others. Its
+socket fills up, `send()` takes fewer bytes or none, and the rest simply waits
+in its `_outBuffer` (tested with a 4.8 MB flood, section 15). That queue has
+no size limit; memory is released when the client disconnects.
+
 **`SIGPIPE`:** sending to a client that already disconnected raises
 `SIGPIPE`, which would kill the server. It's ignored (section 11), so
 `send()` just returns -1 and the client is disconnected.
@@ -472,33 +515,42 @@ data, and erasing nothing would send the first 3 bytes twice.
 
 ## 9. The journey of one message, end to end
 
-A client types `PING x` in `nc -C`. Steps marked 🚧 need the dispatcher.
+`ana` (fd 4) and `bob` (fd 5) are both in `#chat`. Ana types `hi` in her
+client, which sends `PRIVMSG #chat :hi`.
 
 ```mermaid
 sequenceDiagram
-  participant U as nc client
+  participant A as ana's client
   participant K as Kernel
   participant S as Server::run
   participant C as Client fd 4
-  participant P as Command::parse
-  U->>K: "PING x\r\n"
+  participant D as Dispatcher
+  participant M as MessageHandler
+  participant B as Client fd 5 - bob
+  A->>K: "PRIVMSG #chat :hi\r\n"
   K-->>S: poll: fd 4 POLLIN
-  S->>K: recv - fd 4 - returns 8 bytes
-  S->>C: appendToBuffer - "PING x\r\n"
-  S->>C: extractLine
-  C-->>S: "PING x", buffer now empty
-  S->>P: parse - "PING x"
-  P-->>S: SUCCESS: name PING, params x
-  Note over S: 🚧 dispatcher calls the PING handler
-  S->>C: 🚧 queue "PONG x", POLLOUT on
-  K-->>S: poll: fd 4 POLLOUT
-  S->>K: send - "PONG x\r\n"
-  S->>S: buffer empty, POLLOUT off
-  K->>U: "PONG x"
+  S->>K: recv - fd 4
+  S->>C: appendToBuffer, extractLine
+  C-->>S: "PRIVMSG #chat :hi"
+  S->>S: handleLine: Command::parse - SUCCESS
+  S->>D: dispatch - server, client, cmd
+  D->>D: registered? known command? find handler
+  D->>M: handlePrivmsg
+  M->>M: channel exists? ana is a member?
+  M->>B: sendToOtherMembers: sendToClient - bob, ":ana!ana@127.0.0.1 PRIVMSG #chat :hi"
+  Note over B: queued, POLLOUT on for fd 5. Nothing sent yet.
+  K-->>S: poll: fd 5 POLLOUT
+  S->>K: flushClient: send - fd 5
+  S->>S: bob's buffer empty, POLLOUT off
+  K->>B: bob's client shows "<ana> hi"
 ```
 
-Notice that nothing ever waits: every step either finishes at once or is
-left in a buffer until `poll()` says the next step can happen.
+- **Ana gets nothing back.** IRC doesn't echo channel messages to the sender;
+  her client already shows what she typed.
+- **The prefix `ana!ana@127.0.0.1`** is added by the server
+  (nick!user@host), so bob knows who sent it. A client can't fake it.
+- Notice that nothing ever waits: every step either finishes at once or is
+  left in a buffer until `poll()` says the next step can happen.
 
 ---
 
@@ -521,25 +573,46 @@ data".
 
 ### `disconnectClient(i)`
 
-1. `delete` the `Client` and erase it from `_clients`
-2. `close(fd)`
-3. erase `_pollFds[i]`, so the loop must **not** `++i` (section 4)
-4. print `Client disconnected: fd N`
+1. **`notifyDisconnect(client)`**: if the client was registered, collect
+   every member of every channel it's in into a `std::set` (so someone who
+   shares 3 channels is in it once), and queue one
+   `:nick!user@host QUIT :Client disconnected` to each (#53).
+2. For every channel: remove the client's **invitation** and **membership**.
+   A channel that becomes empty is deleted.
+3. `delete` the `Client` and erase it from `_clients`.
+4. `close(fd)`.
+5. erase `_pollFds[i]`, so the loop must **not** `++i` (section 4).
+6. print `Client disconnected: fd N`.
 
-🚧 The `TODO` there: remove the client from every channel and notify the
-other members, once channels exist.
+**Why notify first?** Step 1 needs the channel memberships to find who to
+tell. After step 2 they're gone.
+
+**Why a `try`/`catch` in `notifyDisconnect()`?** Queuing can throw
+`std::bad_alloc`. The cleanup in steps 2–5 must happen anyway, or the
+channels would keep a pointer to a deleted `Client`.
+
+**Why is it safe to queue to other clients here?** It only appends to their
+`_outBuffer` and turns on `POLLOUT` in their entry. It never removes an entry
+from `_pollFds`, so the loop's index stays valid.
+
+🚧 **An explicit `QUIT` command isn't handled yet (#55).** Today a client
+that sends `QUIT :bye` stays connected until it closes the socket itself
+(real clients do, right after). Members then get `Client disconnected`
+instead of `bye`. Doing it properly needs care: the QUIT handler runs
+**inside** `readFromClient()`'s line loop, so it must not delete the client
+there (see the `TODO(QUIT)` in that function).
 
 ### A client's whole life
 
 ```mermaid
 stateDiagram-v2
   [*] --> Connected: accept, new Client, POLLIN
-  Connected --> Connected: recv, buffer, parse, queue replies, send
-  Connected --> Registered: 🚧 PASS, NICK, USER done, 001-004 sent
-  Registered --> Registered: 🚧 JOIN, PRIVMSG, MODE, ...
+  Connected --> Connected: PASS / NICK / USER, other commands get 451
+  Connected --> Registered: password ok + nick + user, 001-004 sent once
+  Registered --> Registered: JOIN, PART, PRIVMSG, NOTICE, MODE, TOPIC, INVITE, KICK
   Connected --> Gone: recv 0 or -1, POLLERR, POLLHUP, flood
-  Registered --> Gone: same, or 🚧 QUIT
-  Gone --> [*]: delete Client, close fd, erase pollfd
+  Registered --> Gone: same, members get QUIT
+  Gone --> [*]: notify, leave channels, delete Client, close fd, erase pollfd
 ```
 
 ---
@@ -575,72 +648,121 @@ sequenceDiagram
   instead of silently going back to sleep.
 - `SIGTERM` does the same as `SIGINT`. `SIGPIPE` is set to `SIG_IGN`
   (`MSG_NOSIGNAL` is Linux-only, so it isn't used).
+- If Ctrl-C lands just before `poll()` starts sleeping, `poll()` isn't
+  interrupted, but its 1-second timeout ends it anyway (section 4).
+- `~Server()` deletes the **channels first**, then the clients: a channel
+  only holds pointers to clients, so deleting it never touches a client.
+- No QUIT messages are sent at shutdown: `~Server()` doesn't go through
+  `disconnectClient()`.
 
 ---
 
-## 12. 🚧 What comes next: registration, commands, channels
+## 12. Commands: dispatcher, registration, channels
 
-None of this is in `main` yet. This is the plan Sami and Ana discussed
-(Sami's message on unifying `Client`), so treat names as provisional.
-
-### The unified `Client`
-
-Sami merges the transport `Client` (fd, buffers, non-copyable, the buffer
-methods) with the registration state from the registration branch:
-password accepted, nickname, username, real name, registered or not. The
-buffers stay **private**, and the `Server` uses the explicit methods
-(`appendToBuffer`, `extractLine`, `queueMessage`, `consumeOutput`...), not
-`friend class Server`.
+Written by Sami (#14–#23, #37, #38, #42–#48), connected to the loop by
+#24.
 
 ### The command flow
 
 ```mermaid
 flowchart LR
   L["complete line"] --> P["Command::parse"]
-  P -->|"error"| I["ignore the line"]
-  P -->|"success"| D["🚧 dispatcher: route by command name"]
-  D -->|"unknown"| E1["queue 421 ERR_UNKNOWNCOMMAND"]
-  D -->|"needs registration, not registered"| E2["queue 451 ERR_NOTREGISTERED"]
-  D --> HND["🚧 handler: PASS NICK USER JOIN PRIVMSG ..."]
-  HND --> R["🚧 Reply helper builds full IRC lines"]
-  R --> Q["client.queue - one or more replies, broadcasts"]
+  P -->|"too long"| E0["queue 417"]
+  P -->|"other error"| I["log and ignore"]
+  P -->|"success"| D["Dispatcher::dispatch"]
+  D -->|"known, needs registration, client not registered"| E2["queue 451"]
+  D -->|"unknown command"| E1["queue 421"]
+  D --> HND["handler from the table"]
+  HND --> R["Reply:: builds full IRC lines"]
+  R --> Q["server.sendToClient - one or more clients"]
   Q --> O["POLLOUT, flushClient, send"]
+  HND -->|"registration complete"| W["queue 001-004 once"]
 ```
 
-Agreed rules:
+### `Dispatcher`: the command table
 
-- **Handlers never touch sockets.** They only queue replies. `send()` only
-  happens in `flushClient()`.
-- A shared **Reply helper** builds complete IRC lines (prefix, numeric,
-  target...).
-- **Registration:** a successful `PASS` must come before the first `NICK`
-  and `USER`. After each registration command, `tryCompleteRegistration()`
-  sends `001`–`004` **exactly once**, when everything is complete.
-- Unknown command → `421`. A command that needs registration, sent before
-  it → `451`.
-- Extra parameters are ignored (lenient server).
-- Disconnect cleanup stays in `Server::disconnectClient()`.
+`src/Dispatcher.cpp` has a table of `{ name, handler function }`:
 
-### Open points to agree on
+| Command | Handler | Before registration? |
+|---|---|---|
+| `PASS`, `NICK`, `USER` | `Registration::handlePass/Nick/User` | ✅ allowed |
+| `PING`, `PONG`, `QUIT` | 🚧 none yet (#54, #55): no reply | ✅ allowed |
+| `NOTICE` | `MessageHandler::handleNotice` | silently ignored |
+| `JOIN`, `PART`, `MODE`, `TOPIC`, `INVITE`, `KICK` | `ChannelHandler::handle...` | ❌ `451` |
+| `PRIVMSG` | `MessageHandler::handlePrivmsg` | ❌ `451` |
+| anything else | none | `421 Unknown command` (registered or not) |
 
-1. **`POLLOUT` for directly queued replies.** If a handler calls
-   `client.queue()` directly, nobody turns `POLLOUT` on, and the reply is
-   never sent. Proposed fix: before each `poll()`, turn on `POLLOUT` for
-   every client where `hasPendingOutput()` is true. That also covers
-   broadcasts to other clients.
-2. **QUIT and a failed PASS.** A handler must not delete the client while
-   `readFromClient()` is still looping over its lines (`client` would point
-   to freed memory). Proposed fix: the handler marks the client, and the
-   server queues the final message, flushes it and disconnects after the
-   loop.
-3. **One method name:** `queueMessage()` (today) or `queue()` (Sami's text).
+`dispatch()`:
+1. rejects with `451` a known command that needs registration;
+2. finds the handler and calls it; it returns `true` if the command was
+   accepted;
+3. if `accepted` and `client.tryCompleteRegistration()` returns `true`
+   (this was the last missing step), queues `001`–`004`;
+4. catches any `std::exception` from a handler and logs it, so one bad
+   command can't crash the server.
 
-### Channels (Sami's issues)
+Every handler has the same signature:
+`bool handler(Server &, Client &, const Command &, const std::string &serverName)`.
 
-`Channel` will store members, operators, topic, invitations and the modes
-`i` (invite-only), `t` (topic restricted to operators), `k` (key), `o`
-(operator) and `l` (user limit). The commands are `JOIN`, `PART`,
-`PRIVMSG`, `KICK`, `INVITE`, `TOPIC` and `MODE`.
+### Registration
+
+| Step | Rule | Errors |
+|---|---|---|
+| `PASS <password>` | must come first; a wrong password clears the accepted flag | `461` missing, `464` incorrect, `462` already registered |
+| `NICK <nick>` | needs `PASS` first; max 9 chars: letters, digits, `-` and the symbols of RFC 2812 2.3.1 (`[]\^_{}`...), not starting with a digit or `-` | `464` password required, `431` none given, `432` invalid, `433` in use |
+| `USER <user> 0 * :<real name>` | needs `PASS` first | `464`, `461`, `462` |
+
+`NICK` and `USER` can come in either order. When all three are done,
+`tryCompleteRegistration()` sets `_registered` and returns `true` **exactly
+once**, and the dispatcher sends:
+
+| Reply | Example |
+|---|---|
+| `001` | `:ircserv 001 ana :Welcome to the Internet Relay Network ana!ana@127.0.0.1` |
+| `002` | `:ircserv 002 ana :Your host is ircserv, running version ircserv-1.0` |
+| `003` | `:ircserv 003 ana :This server was created Wed Dec 16 2026 at 16:16:02 UTC` |
+| `004` | `:ircserv 004 ana ircserv ircserv-1.0 * :*` (mode lists are placeholders) |
+
+A registered client can change its nick: the server echoes
+`:old!user@host NICK :new`.
+
+### `Reply`: building lines
+
+`Reply::numeric(serverName, client, code, params, text)` builds
+`:ircserv <code> <nick> <params> :<text>`. Before a nick is set, the target is
+`*`. Replies never include `\r\n`: `queueMessage()` adds it.
+
+### Channels: the `Channel` class
+
+| Field | Meaning |
+|---|---|
+| `_name` | `#chat` (looked up case-insensitively: `#Chat` = `#chat`) |
+| `_members`, `_operators`, `_invited` | `std::set<Client *>`, non-owning. An operator must be a member. |
+| `_topic` | empty = no topic |
+| `_inviteOnly` (`+i`), `_topicRestricted` (`+t`) | flags |
+| `_key` (`+k`) | empty = no key; max 23 chars |
+| `_userLimit` (`+l`) | 0 = no limit |
+
+The first client to `JOIN` a new channel creates it and becomes its
+operator (`@`). When the last member leaves, the channel is deleted.
+
+### Channel commands
+
+| Command | Does | Main errors |
+|---|---|---|
+| `JOIN #a,#b [key1,key2]` | joins, creates if needed; sends `JOIN` to all members, then topic (`332`) and names (`353`, `366`) to the joiner. `JOIN 0` leaves every channel. | `403`/`476` bad name, `471` full (`+l`), `473` invite-only (`+i`), `475` wrong key (`+k`) |
+| `PART #a [:reason]` | leaves; `PART` sent to all members, including the one leaving | `403`, `442` not on channel |
+| `PRIVMSG <nick or #chan> :text` | sends to one user, or to every other member | `401` no such nick, `403`, `404` not a member, `411`, `412` |
+| `NOTICE` | like `PRIVMSG`, but **never** gets an error reply (RFC 2812 3.3.2) | none |
+| `TOPIC #a` / `TOPIC #a :new` | show (`331`/`332`) or change it; with `+t` only operators may change | `442`, `482` not operator |
+| `INVITE nick #a` | invites (`341` to the inviter, `INVITE` to the target); on a `+i` channel only operators may invite | `401`, `442`, `443` already on channel, `482` |
+| `KICK #a nick [:reason]` | operator removes a member; `KICK` sent to all members | `441` target not on channel, `442`, `482` |
+| `MODE #a` | shows the modes (`324`); key and limit values only to members | `403` |
+| `MODE #a +i-t+k+o+l ...` | changes modes; the change is sent to all members | `482`, `472` unknown mode, `461` missing parameter, `467` key already set |
+
+Mode parameters: `+k <key>`, `+o <nick>` / `-o <nick>`, `+l <number>`.
+`-k`, `-l`, `+i`, `-i`, `+t`, `-t` take none. `MODE <your own nick> ...`
+(user modes, which irssi sends after connecting) is silently ignored.
 
 ---
 
@@ -658,6 +780,9 @@ These are what evaluators check.
 | Partial sends handled | Per-client output buffer, only sent bytes removed, `POLLOUT` only while needed. |
 | Server owns every fd | Each fd is closed exactly once. `Server` and `Client` can't be copied. |
 | No leaks on any exit | Errors, disconnects and Ctrl-C all end with valgrind showing no leaks and no open sockets (checked by `make test`). |
+| Handlers never touch sockets | Handlers only call `sendToClient()`. Only `flushClient()` calls `send()`. |
+| One bad command can't crash the server | `Dispatcher::dispatch()` catches every `std::exception` from a handler. |
+| No dangling pointers | A client is removed from every channel before it's deleted; a channel is deleted when it becomes empty. |
 | C++98 | `-std=c++98 -Wall -Wextra -Werror`. |
 
 ---
@@ -667,10 +792,15 @@ These are what evaluators check.
 | File | Contents |
 |---|---|
 | `src/main.cpp` | Argument validation, `try` / `catch` around the server |
-| `include/Server.hpp`, `src/Server.cpp` | Listening socket, `poll()` loop, accept, read, write, disconnect, signals |
-| `include/Client.hpp`, `src/Client.cpp` | One connection: fd, input buffer, output buffer |
+| `include/Server.hpp`, `src/Server.cpp` | Listening socket, `poll()` loop, accept, read, write, disconnect, signals; owns clients and channels |
+| `include/Client.hpp`, `src/Client.cpp` | One connection: fd, IP, input and output buffers, registration state (password ok, nick, user, real name) |
 | `include/Command.hpp`, `src/Command.cpp` | `Command::parse()`: prefix, command, params, trailing |
-| `include/Channel.hpp`, `src/Channel.cpp` | 🚧 empty for now |
+| `include/Dispatcher.hpp`, `src/Dispatcher.cpp` | Command table, `451` / `421`, `001`–`004`, catches handler exceptions |
+| `include/Registration.hpp`, `src/Registration.cpp` | `PASS`, `NICK`, `USER` |
+| `include/Reply.hpp`, `src/Reply.cpp` | Builds numeric replies and `001`–`004` |
+| `include/Channel.hpp`, `src/Channel.cpp` | One channel: members, operators, invitations, topic, modes |
+| `include/ChannelHandler.hpp`, `src/ChannelHandler.cpp` | `JOIN`, `PART`, `MODE`, `TOPIC`, `INVITE`, `KICK` |
+| `include/MessageHandler.hpp`, `src/MessageHandler.cpp` | `PRIVMSG`, `NOTICE` |
 | `tests/test_server.py` | Integration tests (section 15) |
 | `.github/workflows/build.yml` | CI: `make re` and `make test` on every PR |
 
@@ -681,15 +811,22 @@ These are what evaluators check.
 | `installSignalHandlers()` | SIGINT / SIGTERM set `g_running = 0`. SIGPIPE ignored. |
 | `initListeningSocket()` | The five socket calls, then `_pollFds[0]` |
 | `failListeningSocket(step)` | Save `strerror(errno)`, close the fd, throw |
-| `run()` | `poll()`, then walk the set by index and react to `revents` |
-| `acceptClients()` | `accept()` until -1. For each: non-blocking, `new Client`, add the `pollfd` |
+| `run()` | `poll()` (1 s timeout), then walk the set by index and react to `revents` |
+| `acceptClients()` | `accept()` until -1. For each: non-blocking, IP to text, `new Client`, add the `pollfd` |
 | `readFromClient(i)` | One `recv()`, append, extract and handle every line, flood check |
-| `handleLine(client, line)` | Skip empty lines, `parse()`, print the result (🚧 dispatch) |
-| `sendToClient(client, msg)` | Queue `msg` and turn `POLLOUT` on |
+| `handleLine(client, line)` | Skip empty lines, `parse()`, `417` or dispatch |
+| `sendToClient(client, msg)` | Queue `msg` and turn `POLLOUT` on (handlers call this) |
 | `setPollOut(fd, on)` | Add or remove `POLLOUT` in that fd's `events` |
 | `flushClient(i)` | One `send()` after `POLLOUT`, erase only the sent bytes |
-| `disconnectClient(i)` | Delete the `Client`, close the fd, erase the `pollfd` |
-| `~Server()` | Close and delete every remaining client, close the listening fd |
+| `notifyDisconnect(client)` | One `QUIT` to each member who shares a channel |
+| `disconnectClient(i)` | Notify, leave every channel, delete the `Client`, close the fd, erase the `pollfd` |
+| `findClientByNick(nick)` | For `PRIVMSG`, `INVITE`, `KICK`, `NICK` collisions |
+| `findChannelByName()`, `createChannel()`, `removeEmptyChannel()`, `getChannelsForClient()` | Channel storage for the handlers |
+| `~Server()` | Delete every channel, close and delete every client, close the listening fd |
+
+Members: `_port`, `_password`, `_listenFd`, `_pollFds`, `_clients`,
+`_channels`, and `_serverName` (`ircserv`), `_version` (`ircserv-1.0`),
+`_creationDate` (set at start-up, UTC) for the replies.
 
 ### `Client`
 
@@ -698,17 +835,19 @@ These are what evaluators check.
 | `appendToBuffer(data, len)` | Add bytes from `recv()` to `_inBuffer` |
 | `extractLine(line)` | Move one complete line out of `_inBuffer`, without its `\r\n` |
 | `bufferSize()` | Bytes still waiting for their `'\n'` |
-| `queueMessage(msg)` | `_outBuffer += msg + "\r\n"` |
+| `queueMessage(msg)` | Build `msg + "\r\n"`, then append it in one step |
 | `hasPendingOutput()`, `getOutBuffer()` | Inspect `_outBuffer` |
 | `consumeOutput(n)` | Erase the first `n` bytes (the ones `send()` took) |
+| `markPasswordAccepted()`, `setNickname()`, `setUserInfo()` | Registration state, set by the handlers |
+| `tryCompleteRegistration()` | Returns `true` once, when password + nick + user are all set |
+| `getNickname()`, `getUsername()`, `getHostname()`, `isRegistered()` | Used to build prefixes and check permissions |
 
 ### `TODO`s in the code
 
 | Where | For |
 |---|---|
-| `readFromClient()` | Stop the line loop safely when a command disconnects the client (QUIT, failed PASS) |
-| `handleLine()` | Dispatch the command (and decide what to send for parse errors) |
-| `disconnectClient()` | Remove the client from channels and notify the members |
+| `readFromClient()` | `TODO(QUIT)`: stop the line loop safely once a command can disconnect the client (#55) |
+| `Reply::myInfo()` | Replace the `*` placeholders in `004` with the real mode lists |
 
 ---
 
@@ -722,10 +861,23 @@ make && ./ircserv 6667 pw
 nc -C localhost 6667
 ```
 
-- Type in each client: the server prints `[fd N] command: ...`.
-- The subject test: type `com`, Ctrl-D, `man`, Ctrl-D, `d`, Enter. The
-  server prints one reassembled command.
-- Ctrl-C a client: `Client disconnected: fd N`, and the others keep working.
+Register and chat (type each line, Enter after each):
+
+```
+PASS pw
+NICK ana
+USER ana 0 * :Ana
+JOIN #test
+PRIVMSG #test :hello
+```
+
+- Do the same in a second terminal with another nick: each sees the other's
+  messages, and `JOIN` shows the names list with `@` for the operator.
+- The subject test: type `com`, Ctrl-D, `man`, Ctrl-D, `d`, Enter. You get
+  **one** reply, `421 COMMAND :Unknown command`, which proves the three
+  pieces were joined into one line (and the name was uppercased).
+- Ctrl-C a client: `Client disconnected: fd N`; the other members get
+  `QUIT :Client disconnected`.
 - Ctrl-C the server with clients connected: `Shutting down`, and every `nc`
   exits.
 
@@ -739,33 +891,53 @@ valgrind --track-fds=yes --leak-check=full ./ircserv 6667 pw
 | Command | Shows |
 |---|---|
 | `ss -ltnp \| grep 6667` | Which process is listening on the port |
+| `ss -tn sport = :6667` | Each client connection; `Send-Q` = bytes the kernel still holds for a slow client |
 | `nc -C localhost 6667` | Connect as a client (`-C` sends `\r\n` on Enter) |
 
 ### Automated: `make test`
 
 `tests/test_server.py` starts the real `./ircserv` and talks to it over TCP.
 Everything runs twice: a **normal pass**, then a **valgrind pass** that
-fails on leaks, memory errors or sockets left open.
+fails on leaks, memory errors or sockets left open. After each group the
+server is stopped with SIGINT: it must still be alive and exit cleanly.
 
 | Group | Checks |
 |---|---|
 | Arguments | Missing args, bad ports, empty password, port in use → exit 1 |
 | Connections | 30 clients at once, a disconnect in the middle of the poll set, close mid-line, reset, 100 connect/close cycles |
-| Input buffering | The subject's `com`/`man`/`d` test, data kept between `recv()`s, lines removed once processed, several commands in one send, bare `\n`, garbage lines |
+| Input buffering | The subject's `com`/`man`/`d` test, data kept between `recv()`s, several commands in one send, bare `\n`, garbage lines |
 | Line limit | 510 + `\r\n` accepted, 511 without `\n` kept, 512 without `\n` disconnects |
+| Registration (+ review) | `PASS`/`NICK`/`USER` in any order, `001`–`004` once, `461`, `464`, `431`–`433`, `462`, `451`, `421`, NOTICE silent, NICK change echoed |
+| Parse errors | too-long line → `417`, malformed line ignored |
+| Channels: JOIN / PART, MODE, INVITE, TOPIC, KICK (+ review) | Every command, its replies, its errors and permissions |
+| Messages: PRIVMSG / NOTICE (+ review) | To a nick, to a channel, errors, NOTICE never answered |
+| QUIT on disconnect | Members get one `QUIT`, even when sharing several channels; others get nothing |
+| Fragmented input (#25, PR #59) | Commands cut across packets (even between `\r` and `\n`), 60 commands in one send, bad lines mixed with good ones |
+| Multiple clients (#26, PR #60) | 10 clients chatting at once; a client that stops reading during a 4.8 MB flood doesn't block the others; it disconnects with output queued without leaking |
 | Shutdown | Ctrl-C with clients connected → exit 0, nothing leaked |
 
-The server doesn't reply to anything yet, so the tests check whether a
-connection stays open or gets closed. The 512-byte flood rule proves that a
-client was accepted, polled and read. 🚧 Once commands reply, tests will
-check replies too: `PING` → `PONG`, `001`–`004`, `421`, `451`, `464`.
+**Groups that skip themselves.** Each channel group lists the commands it
+needs (`commands = ("JOIN", "MODE")`). Before running, it sends each one with
+no parameters: a command that exists always replies (`461`...). If one stays
+silent, the whole group is skipped with the reason, for example `MODE not
+implemented yet (#44)`. That kept `main` green while PRs landed in any
+order.
+
+**"(review)" groups** check what was asked in a PR review. They failed until
+the fix landed.
+
+**Mutation checks** (done by hand when writing tests): break the server on
+purpose in a scratch copy and check the tests fail. For example, making
+`extractLine()` drop unfinished lines makes 5 fragmented-input tests fail;
+making client sockets blocking makes the slow-client test fail. A test that
+passes on broken code proves nothing.
 
 | Command | Does |
 |---|---|
-| `make test` | Both passes. A valgrind report is printed only when something is wrong. |
+| `make test` | Both passes (~3 min). A valgrind report is printed only when something is wrong. |
 | `make test FULL=1` | Also prints every valgrind report |
-| `make test FAST=1` | Normal pass only, about 3 s |
-| `python3 tests/test_server.py LineLimit` | Only the matching tests |
+| `make test FAST=1` | Normal pass only (~45 s) |
+| `python3 tests/test_server.py Topic` | Only the matching tests |
 
 Every server and valgrind log is saved in `tests/.logs/` (ignored by git).
 
@@ -784,7 +956,51 @@ output.
 
 ---
 
-## 16. Team workflow: branches, PRs, reviews
+## 16. Using a real client (irssi)
+
+The subject requires the server to work with a **reference client**. We use
+irssi. Tested with irssi 1.2.3 on Dec 16 (#28).
+
+```bash
+./ircserv 6667 pw                 # terminal 1
+irssi                             # terminal 2
+```
+
+In irssi:
+
+```
+/connect 127.0.0.1 6667 pw
+/join #test
+hello everyone                    (a channel message)
+/msg bob hi                       (private message)
+/topic #test new topic
+/mode #test +t
+/mode #test +k secret
+/op bob                           (= MODE #test +o bob)
+/invite bob #test
+/kick bob bye
+/quit see you
+```
+
+Add a second user with `nc -C localhost 6667` (section 15) to see the other
+side.
+
+**What irssi sends by itself, and what it gets:**
+
+| irssi sends | Our server | Effect |
+|---|---|---|
+| `CAP LS` (before `PASS`) | `421 Unknown command` | none: irssi carries on |
+| `MODE ana +i` after `001` | silently ignored (user modes) | none |
+| `MODE #test`, `WHO #test` after joining | `324`, and `421` for `WHO` | none visible |
+| `PING ircserv` to measure lag | 🚧 no reply yet (#54, PR #61) | the status bar shows `Lag: 26 (??)` and growing; irssi disconnects after a few minutes |
+| `QUIT :see you` | 🚧 ignored (#55) | irssi closes the socket itself; members see `Client disconnected` instead of `see you` |
+
+**Before the evaluation:** once #54 and #55 are merged, repeat this session.
+The lag should stay at 0, and `/quit` should show its reason to the others.
+
+---
+
+## 17. Team workflow: branches, PRs, reviews
 
 ```mermaid
 flowchart LR
@@ -811,19 +1027,24 @@ flowchart LR
   is reviewed by the other person (`CODEOWNERS` lists both), and must pass CI.
 - **Branch prefixes:** `feature/` for new code, `fix/` for fixes, `ci/` for
   tests and CI, `docs/` for documentation, `chore/` for repo setup.
-- **`ci/tests`** is kept as a long-lived branch for adding tests as the
-  project grows. Run `git pull origin main` on it before each new round of
-  tests.
+- **Tests** go on short branches from `main` (`test/fragmented-input`,
+  `test/multiple-clients`), one per issue. The old long-lived `ci/tests`
+  branch was deleted after its last merge.
+- **Keep a branch up to date with `main`:** `git fetch origin` then
+  `git merge origin/main` on the branch. GitHub can report a conflict or
+  "out of date" for stacked PRs even when a local merge is clean (two
+  merge bases); merging `main` into the branch fixes it.
 - **Stacked branches:** a branch made from another unmerged branch carries
   that branch's commits into its PR. Merge the base PR first, or set the PR's
-  base to that branch.
+  base to that branch. Sami's channel PRs #42–#48 were a stack: each was
+  merged in order, after merging `main` into it.
 - **Division of work:** Ana does the transport layer (sockets, poll, buffers,
   disconnects). Sami does the protocol layer (parser, registration, commands,
   channels). Integration and testing are shared. See `docs/PROJECT_DIVISION.md`.
 
 ---
 
-## 17. Check yourself
+## 18. Check yourself
 
 <details>
 <summary>Why does the listening socket never receive chat messages?</summary>
@@ -940,18 +1161,77 @@ disconnects that client.
 </details>
 
 <details>
-<summary>🚧 If a handler calls client.queue() directly, why might the reply never be sent?</summary>
+<summary>If a handler called <code>client.queueMessage()</code> directly, why might the reply never be sent?</summary>
 
 Queuing alone doesn't turn `POLLOUT` on, and `flushClient()` only runs after
-`POLLOUT`. That's open point 1 in section 12: turn `POLLOUT` on before each
-`poll()` for every client with pending output.
+`POLLOUT`. That's why handlers always go through `server.sendToClient()`,
+which does both. (This was an open point when the plan was written; using
+`sendToClient()` everywhere settled it.)
 </details>
 
 <details>
-<summary>🚧 Why must a QUIT handler not call disconnectClient() itself?</summary>
+<summary>Why do handlers call <code>sendToClient()</code> instead of <code>send()</code>?</summary>
 
-`readFromClient()` is still in its `extractLine()` loop and holds a pointer
-to the `Client`. Deleting it there means the next loop step uses freed
-memory. The handler should mark the client, and the server disconnects it
-after the loop.
+`send()` may only be called after `poll()` reports `POLLOUT`, and it may take
+only part of the data. `sendToClient()` just appends to the client's
+`_outBuffer` and turns `POLLOUT` on; `flushClient()` sends when the socket is
+ready. So no handler can ever block the server, and partial sends are handled
+in one place.
+</details>
+
+<details>
+<summary>Bob shares three channels with Ana and Ana's connection drops. How many QUIT lines does Bob get, and why?</summary>
+
+One. `notifyDisconnect()` first collects the members of all of Ana's channels
+into a `std::set<Client *>`, which keeps each client once, then sends to each
+client in the set.
+</details>
+
+<details>
+<summary>Why is the QUIT notice sent before Ana is removed from her channels?</summary>
+
+The server finds who to notify by looking at Ana's channel memberships. Once
+she's removed from the channels, that information is gone.
+</details>
+
+<details>
+<summary>A client stops reading but stays connected while others flood the channel. Does the server freeze?</summary>
+
+No. Every socket is non-blocking and `send()` only happens after `POLLOUT`. The
+slow client's socket fills up, so `poll()` stops reporting `POLLOUT` for it,
+and its messages wait in its `_outBuffer`. Everyone else keeps being served.
+The memory is released when the client disconnects.
+</details>
+
+<details>
+<summary>Why does <code>queueMessage()</code> build the full line in a temporary string first?</summary>
+
+So a failed allocation leaves `_outBuffer` unchanged. Appending the message
+and then `\r\n` separately could leave half a message without its line end,
+and the next reply would be glued to it.
+</details>
+
+<details>
+<summary>A client sends <code>JOIN #test</code> before <code>PASS</code>. What happens? And <code>FOO</code>?</summary>
+
+`JOIN` is a known command that needs registration, so the dispatcher answers
+`451 You have not registered` and never calls the handler. `FOO` is unknown,
+so it gets `421 Unknown command`, registered or not.
+</details>
+
+<details>
+<summary>Why can't the QUIT command just call <code>disconnectClient()</code> from its handler?</summary>
+
+The handler runs inside `readFromClient()`'s `while (extractLine(...))` loop.
+`disconnectClient()` deletes the `Client`, so the next loop step would use
+freed memory, and the poll-set index would be wrong. The client must be
+marked, and disconnected after the loop (#55).
+</details>
+
+<details>
+<summary>What happens to a channel's pointers when its last member disconnects?</summary>
+
+`disconnectClient()` removes the client from every channel, and a channel
+that becomes empty is deleted right there. No channel is left holding a
+pointer to the deleted `Client`.
 </details>
