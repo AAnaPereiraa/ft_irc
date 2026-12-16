@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <memory>
 #include <utility>
+#include <set>
 
 // ---------------------------------------------------------------------------
 // Signals
@@ -413,8 +414,48 @@ bool Server::flushClient(size_t index)
 	return true;
 }
 
+void Server::notifyDisconnect(Client &departing)
+{
+	if (!departing.isRegistered())
+		return;
+
+	try
+	{
+		// Collect each recipient once, even when multiple channels are shared.
+		std::set<Client *> recipients;
+		for (std::map<std::string, Channel *>::const_iterator channelIt = _channels.begin(); channelIt != _channels.end(); ++channelIt)
+		{
+			Channel &channel = *channelIt->second;
+			if (!channel.hasMember(departing))
+				continue;
+
+			const std::set<Client *> &members = channel.getMembers();
+			for (std::set<Client *>::const_iterator memberIt = members.begin(); memberIt != members.end(); ++memberIt)
+			{
+				if (*memberIt != &departing)
+					recipients.insert(*memberIt);
+			}
+		}
+
+		// Reserve two bytes for the CRLF appended by queueMessage().
+		const std::string line = ":" + departing.getNickname() + "!" + departing.getUsername() + "@" + departing.getHostname() + " QUIT :Client disconnected";
+		if (line.size() > MAX_LINE_LEN - 2)
+		{
+			std::cerr << "disconnectClient: QUIT line is too long" << std::endl;
+			return;
+		}
+
+		for (std::set<Client *>::iterator recipientIt = recipients.begin(); recipientIt != recipients.end(); ++recipientIt)
+			sendToClient(**recipientIt, line);
+	}
+	catch (const std::exception &e)
+	{
+		// Cleanup must continue even if a notification cannot be queued.
+		std::cerr << "disconnectClient: QUIT notification failed: " << e.what() << std::endl;
+	}
+}
+
 // Closes the client's socket, frees the Client and removes its poll entry.
-// TODO: notify affected users when a client disconnects.
 void Server::disconnectClient(size_t index)
 {
 	const int fd = _pollFds[index].fd;
@@ -422,6 +463,8 @@ void Server::disconnectClient(size_t index)
 	std::map<int, Client *>::iterator it = _clients.find(fd);
 	if (it != _clients.end())
 	{
+		notifyDisconnect(*it->second);
+
 		// Remove memberships before deleting the client to avoid dangling pointers.
 		// Delete channels that become empty.
         std::map<std::string, Channel *>::iterator channelIt = _channels.begin();
