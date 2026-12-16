@@ -5,6 +5,7 @@
 #include "Server.hpp"
 #include "Reply.hpp"
 #include "ChannelHandler.hpp"
+#include "MessageHandler.hpp"
 #include <exception>
 #include <iostream>
 
@@ -23,10 +24,10 @@ static const CommandEntry commands[] = {
     {"PING", 0},
     {"PONG", 0},
     {"QUIT", 0},
-    {"NOTICE", 0},
+    {"NOTICE", MessageHandler::handleNotice},
     {"JOIN", ChannelHandler::handleJoin},
     {"PART", ChannelHandler::handlePart},
-    {"PRIVMSG", 0},
+    {"PRIVMSG", MessageHandler::handlePrivmsg},
     {"KICK", ChannelHandler::handleKick},
     {"INVITE", ChannelHandler::handleInvite},
     {"TOPIC", ChannelHandler::handleTopic},
