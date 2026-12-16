@@ -16,7 +16,8 @@ server does not answer yet (dispatcher not wired, #24) they are skipped
 with a visible reason, and run by themselves once it does.
 
 The channel and message tests (ChannelTestCase: JOIN, PART, MODE, INVITE,
-TOPIC, KICK, PRIVMSG, NOTICE, PRs #42-#48) work the same way, and each
+TOPIC, KICK, PRIVMSG, NOTICE, PRs #42-#48, and the QUIT sent to channel
+members when a client disconnects, PR #53) work the same way, and each
 group is also skipped while a command it needs is not implemented yet
 (the command gets no reply), naming the PR that brings it. The groups
 marked "(review)" check what was asked in those PR reviews, and fail until
@@ -1575,6 +1576,57 @@ class TestPrivmsg(ChannelTestCase):
                 self.assert_no_reply(b)
 
 
+class TestQuitOnDisconnect(ChannelTestCase):
+    """channel members are told when a client disconnects (PR #53, #49)"""
+    title = "Channels: QUIT on disconnect"
+    commands = ("JOIN", "PART")
+
+    def test_members_get_quit(self):
+        """member disconnects: the others get QUIT from its prefix"""
+        a, b, c = self.channel("#qd1", "qda1", "qdb1", "qdc1")
+        b.close()
+        for sock in (a, c):
+            source, params = self.expect_msg(sock, "QUIT")
+            self.assertTrue(source.startswith("qdb1!qdb1@"), "QUIT source %r" % source)
+            self.assertEqual(len(params), 1, "QUIT has one parameter (the reason)")
+
+    def test_quit_sent_once(self):
+        """several shared channels: still only one QUIT"""
+        a, b = self.channel("#qd2a", "qda2", "qdb2")
+        self.join(a, "#qd2b")
+        self.join(b, "#qd2b")
+        self.drain(a, b)
+        b.close()
+        self.expect_msg(a, "QUIT")
+        self.assert_no_reply(a)
+
+    def test_no_shared_channel_no_quit(self):
+        """clients sharing no channel with it hear nothing"""
+        a, = self.channel("#qd3a", "qda3")
+        b, = self.channel("#qd3b", "qdb3")
+        c = self.register("qdc3")
+        b.close()
+        self.assert_no_reply(a)
+        self.assert_no_reply(c)
+
+    def test_parted_member_no_quit(self):
+        """a member who already left the channel hears nothing"""
+        a, b = self.channel("#qd4", "qda4", "qdb4")
+        self.send(a, "PART #qd4")
+        self.drain(a, b)
+        b.close()
+        self.assert_no_reply(a)
+
+    def test_unregistered_disconnect_silent(self):
+        """a client that never registered leaves without any QUIT"""
+        a, = self.channel("#qd5", "qda5")
+        u = self.connect()
+        self.send(u, "PASS " + PASSWORD, "NICK qdu5")
+        time.sleep(QUIET)
+        u.close()
+        self.assert_no_reply(a)
+
+
 # --- Review requests: these fail until the PR is fixed --------------------
 
 class TestChannelModeReview(ChannelTestCase):
@@ -1670,6 +1722,7 @@ class TestShutdown(unittest.TestCase):
 TEST_CLASSES = [TestArguments, TestConnections, TestInputBuffering, TestLineLimit,
                 TestRegistration, TestRegistrationReview,
                 TestJoinPart, TestChannelMode, TestInvite, TestTopic, TestKick, TestPrivmsg,
+                TestQuitOnDisconnect,
                 TestChannelModeReview, TestInviteReview, TestPrivmsgReview,
                 TestShutdown]
 
