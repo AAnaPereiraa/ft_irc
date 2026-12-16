@@ -11,6 +11,10 @@ the server keeps a connection open or closes it. The rule we use is the
 gets disconnected. That proves a client was accepted, polled and read, and
 that buffering works across several recv() calls.
 
+The fragmented input tests (#25) go further now that the server replies:
+commands cut across several packets, many commands glued in one, and bad
+lines mixed with good ones must all give the right replies, in order.
+
 The registration tests (ReplyTestCase) read the numeric replies. While the
 server does not answer yet (dispatcher not wired, #24) they are skipped
 with a visible reason, and run by themselves once it does.
@@ -1649,6 +1653,92 @@ class TestQuitOnDisconnect(ChannelTestCase):
         self.assert_no_reply(a)
 
 
+class TestFragmentedInput(ChannelTestCase):
+    """commands split across packets or glued in one (#25)"""
+    title = "Fragmented input"
+    commands = ("PRIVMSG",)
+
+    def send_pieces(self, sock, *pieces):
+        """Each piece in its own TCP packet: no Nagle batching, and a pause
+        so the server gets one recv() per piece."""
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.send_in_pieces(sock, *pieces)
+
+    def texts(self, sock, count):
+        """Read `count` PRIVMSGs; return their texts in arrival order."""
+        return [self.expect_msg(sock, "PRIVMSG")[1][-1] for _ in range(count)]
+
+    def test_registration_in_pieces(self):
+        """PASS/NICK/USER cut mid-word and between '\\r' and '\\n' -> 001"""
+        s = self.connect()
+        self.send_pieces(s, b"PA", b"SS test", b"pass\r", b"\nNICK fr",
+                         b"a1\r\nUSER fra1 0 * :F", b"ra\r\n")
+        self.assertEqual(self.expect(s, "001")[0], "fra1")
+
+    def test_message_split_delivered_whole(self):
+        """PRIVMSG in 3 packets arrives once, complete"""
+        a = self.register("fra2")
+        b = self.register("frb2")
+        self.send_pieces(a, b"PRIVMSG frb2 :hel", b"lo wor", b"ld\r\n")
+        self.assertEqual(self.texts(b, 1), ["hello world"])
+        self.assert_no_reply(b)
+
+    def test_complete_line_runs_before_rest_arrives(self):
+        """full line runs at once; the unfinished one waits for its end"""
+        a = self.register("fra3")
+        b = self.register("frb3")
+        self.send(a, "PRIVMSG frb3 :first")
+        a.sendall(b"PRIVMSG frb3 :sec")
+        self.assertEqual(self.texts(b, 1), ["first"])
+        self.assert_no_reply(b)
+        a.sendall(b"ond\r\n")
+        self.assertEqual(self.texts(b, 1), ["second"])
+
+    def test_commands_in_one_packet_in_order(self):
+        """5 commands in one send() -> all run, in order"""
+        a = self.register("fra4")
+        b = self.register("frb4")
+        a.sendall(b"".join(b"PRIVMSG frb4 :%d\r\n" % i for i in range(5)))
+        self.assertEqual(self.texts(b, 5), [str(i) for i in range(5)])
+
+    def test_many_commands_cross_recv_boundaries(self):
+        """60 commands (~2 KB) in one send() -> all 60, in order"""
+        # The server reads 512 bytes at a time, so several lines are cut
+        # between two recv() calls.
+        a = self.register("fra5")
+        b = self.register("frb5")
+        a.sendall(b"".join(b"PRIVMSG frb5 :message %02d\r\n" % i for i in range(60)))
+        self.assertEqual(self.texts(b, 60), ["message %02d" % i for i in range(60)])
+
+    def test_mixed_line_endings_and_empty_lines(self):
+        """'\\n', '\\r\\n' and empty lines mixed in one packet"""
+        a = self.register("fra6")
+        b = self.register("frb6")
+        a.sendall(b"\r\n\nPRIVMSG frb6 :one\nPRIVMSG frb6 :two\r\n\r\n")
+        self.assertEqual(self.texts(b, 2), ["one", "two"])
+        self.assert_no_reply(a)
+
+    def test_bad_lines_do_not_block_others(self):
+        """malformed and too-long lines between good ones: good ones run"""
+        a = self.register("fra7")
+        b = self.register("frb7")
+        long_line = b"PRIVMSG frb7 :" + b"x" * (MAX_LINE - 1 - len("PRIVMSG frb7 :")) + b"\n"
+        a.sendall(b"PRIVMSG frb7 :before\r\n:onlyaprefix\r\n" + long_line
+                  + b"PRIVMSG frb7 :after\r\n")
+        self.assertEqual(self.texts(b, 2), ["before", "after"])
+        self.expect(a, "417")
+        self.assert_still_open(a)
+
+    def test_unfinished_line_dropped_on_disconnect(self):
+        """line without its end is never run, even when the client leaves"""
+        a = self.register("fra8")
+        b = self.register("frb8")
+        a.sendall(b"PRIVMSG frb8 :never sent")
+        time.sleep(QUIET)
+        a.close()
+        self.assert_no_reply(b)
+
+
 # --- Review requests: these fail until the PR is fixed --------------------
 
 class TestChannelModeReview(ChannelTestCase):
@@ -1744,7 +1834,7 @@ class TestShutdown(unittest.TestCase):
 TEST_CLASSES = [TestArguments, TestConnections, TestInputBuffering, TestLineLimit,
                 TestRegistration, TestParseErrors, TestRegistrationReview,
                 TestJoinPart, TestChannelMode, TestInvite, TestTopic, TestKick, TestPrivmsg,
-                TestQuitOnDisconnect,
+                TestQuitOnDisconnect, TestFragmentedInput,
                 TestChannelModeReview, TestInviteReview, TestPrivmsgReview,
                 TestShutdown]
 
