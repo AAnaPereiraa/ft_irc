@@ -2,7 +2,7 @@
 #include "Server.hpp"
 
 Channel::Channel(const std::string &name)
-    : _name(name), _inviteOnly(false), _topicRestricted(false), _userLimit(0)
+    : _name(name), _inviteOnly(false), _topicRestricted(!name.empty() && name[0] == '+'), _userLimit(0), _creator(NULL), _creatorAssigned(false)
 {}
 
 const std::string &Channel::getName() const
@@ -15,12 +15,6 @@ bool Channel::addMember(Client &client)
     return (_members.insert(&client).second);
 }
 
-bool Channel::removeMember(Client &client)
-{
-    _operators.erase(&client);
-    return (_members.erase(&client) != 0);
-}
-
 bool Channel::hasMember(Client &client) const
 {
     return (_members.find(&client) != _members.end());
@@ -31,9 +25,18 @@ bool Channel::isEmpty() const
     return (_members.empty());
 }
 
+bool Channel::removeMember(Client &client)
+{
+    if (_creator == &client)
+        _creator = NULL;
+
+    _operators.erase(&client);
+    return (_members.erase(&client) != 0);
+}
+
 bool Channel::addOperator(Client &client)
 {
-    if (!hasMember(client))
+    if ((!_name.empty() && _name[0] == '+') || !hasMember(client))
         return (false);
 
     return (_operators.insert(&client).second);
@@ -132,4 +135,22 @@ bool Channel::isFull() const
 const std::set<Client *> &Channel::getMembers() const
 {
     return (_members);
+}
+
+bool Channel::setCreator(Client &client)
+{
+    if (_name.empty() || _name[0] != '!' || _creatorAssigned || _members.size() != 1 || !hasMember(client))
+        return (false);
+
+    if (!isOperator(client) && !addOperator(client))
+        return (false);
+
+    _creator = &client;
+    _creatorAssigned = true;
+    return (true);
+}
+
+bool Channel::isCreator(const Client &client) const
+{
+    return (_creator == &client);
 }

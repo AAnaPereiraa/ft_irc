@@ -74,6 +74,13 @@ class Server
 		// Deletes an empty channel; returns false if missing or not empty.
 		// Any pointers to a deleted channel become invalid.
 		bool				removeEmptyChannel(const std::string &name);
+		// Returns non-owning pointers to channels containing client.
+		// Pointers become invalid when their channels are deleted.
+		std::vector<Channel *> getChannelsForClient(Client &client) const;
+		// Finds a safe channel by short name, without the leading '!'.
+		// Returns NULL if none exists or if multiple channels match.
+		// Sets ambiguous to true when multiple channels match.
+		Channel				*findSafeChannelByShortName(const std::string &shortName, bool &ambiguous) const;
 };
 
 #endif

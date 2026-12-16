@@ -543,6 +543,19 @@ Channel *Server::findChannelByName(const std::string &name) const
     return (NULL);
 }
 
+std::vector<Channel *> Server::getChannelsForClient(Client &client) const
+{
+    std::vector<Channel *> channels;
+
+    for (std::map<std::string, Channel *>::const_iterator it = _channels.begin(); it != _channels.end(); ++it)
+    {
+        if (it->second->hasMember(client))
+            channels.push_back(it->second);
+    }
+
+    return (channels);
+}
+
 Channel *Server::createChannel(const std::string &name)
 {
     if (findChannelByName(name) != NULL)
@@ -572,4 +585,44 @@ bool Server::removeEmptyChannel(const std::string &name)
         }
     }
     return (false);
+}
+
+Channel *Server::findSafeChannelByShortName(const std::string &shortName, bool &ambiguous) const
+{
+    ambiguous = false;
+    Channel *match = NULL;
+
+    for (std::map<std::string, Channel *>::const_iterator it = _channels.begin(); it != _channels.end(); ++it)
+    {
+        const std::string &name = it->first;
+
+        if (name.size() <= 6 || name[0] != '!')
+            continue;
+
+        bool validId = true;
+
+        for (std::string::size_type i = 1; i <= 5; ++i)
+        {
+            char c = name[i];
+
+            if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+            {
+                validId = false;
+                break;
+            }
+        }
+
+        if (!validId || !sameChannelName(name.substr(6), shortName))
+            continue;
+
+        if (match != NULL)
+        {
+            ambiguous = true;
+            return (NULL);
+        }
+
+        match = it->second;
+    }
+
+    return (match);
 }
