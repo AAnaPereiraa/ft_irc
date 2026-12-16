@@ -1020,3 +1020,120 @@ bool ChannelHandler::handleTopic(Server &server, Client &client, const Command &
     channel->sendToOtherMembers(server, client, topicLine);
     return (true);
 }
+
+// Processes KICK requests and removes successfully kicked members.
+bool ChannelHandler::handleKick(Server &server, Client &client, const Command &command, const std::string &serverName)
+{
+    if (!client.isRegistered())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "451", "", "You have not registered"));
+        return (false);
+    }
+
+    const std::vector<std::string> &params = command.getParams();
+
+    if (params.size() < 2 || params[0].empty() || params[1].empty())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "KICK", "Not enough parameters"));
+        return (false);
+    }
+
+    if (params.size() > 3)
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "KICK", "Too many parameters"));
+        return (false);
+    }
+
+    const std::vector<std::string> channels = splitCommaSeparated(params[0]);
+    const std::vector<std::string> users = splitCommaSeparated(params[1]);
+
+    // RFC 2812 section 3.2.8 allows one channel with many users,
+    // or equal-length channel and user lists that are paired by index.
+    if (channels.size() != 1 && channels.size() != users.size())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "KICK", "Channel and user lists do not match"));
+        return (false);
+    }
+
+    const std::string reason = params.size() > 2 ? params[2] : client.getNickname();
+    bool kicked = false;
+
+    for (std::size_t i = 0; i < users.size(); ++i)
+    {
+        const std::string &channelTarget = channels.size() == 1 ? channels[0] : channels[i];
+        const std::string &userTarget = users[i];
+        const std::string replyChannel = safeReplyTarget(channelTarget, 50);
+
+        if (!isValidJoinTarget(channelTarget))
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "476", replyChannel, "Bad Channel Mask"));
+            continue;
+        }
+
+        Channel *channel = server.findChannelByName(channelTarget);
+
+        if (channel == NULL)
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "403", replyChannel, "No such channel"));
+            continue;
+        }
+
+        if (!channel->hasMember(client))
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "442", channel->getName(), "You're not on that channel"));
+            continue;
+        }
+
+        if (!channel->isOperator(client))
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "482", channel->getName(), "You're not channel operator"));
+            continue;
+        }
+
+        Client *target = server.findClientByNick(userTarget);
+
+        if (target == NULL || !channel->hasMember(*target))
+        {
+            std::string replyNick = userTarget;
+            bool safeNick = !replyNick.empty() && replyNick.size() <= 9;
+
+            for (std::string::size_type j = 0; safeNick && j < replyNick.size(); ++j)
+            {
+                unsigned char c = static_cast<unsigned char>(replyNick[j]);
+                if (c < 33 || c > 126)
+                    safeNick = false;
+            }
+
+            if (!safeNick)
+                replyNick = "*";
+
+            server.sendToClient(client, Reply::numeric(serverName, client, "441", replyNick + " " + channel->getName(), "They aren't on that channel"));
+            continue;
+        }
+
+        const std::string channelName = channel->getName();
+        std::string line = clientPrefix(client) + " KICK " + channelName + " " + target->getNickname();
+
+        if (line.size() + 2 > MAX_LINE_LEN - 2)
+            throw std::length_error("handleKick: KICK prefix is too long");
+
+        // Truncate only the comment so the valid kick still takes effect.
+        const std::size_t maxReason = MAX_LINE_LEN - 2 - line.size() - 2;
+        std::string truncatedReason = reason;
+
+        if (truncatedReason.size() > maxReason)
+            truncatedReason.resize(maxReason);
+
+        line += " :" + truncatedReason;
+
+        // Notify the whole channel before removing the target.
+        server.sendToClient(client, line);
+        channel->sendToOtherMembers(server, client, line);
+
+        channel->removeMember(*target);
+        server.removeEmptyChannel(channelName);
+        kicked = true;
+    }
+
+    return (kicked);
+}

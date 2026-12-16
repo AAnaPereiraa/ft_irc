@@ -60,6 +60,9 @@ class ChannelHandler
 
         // Handles TOPIC queries and updates.
         static bool handleTopic(Server &server, Client &client, const Command &command, const std::string &serverName);
+
+        // Kicks one or more users from their channel or channels.
+        static bool handleKick(Server &server, Client &client, const Command &command, const std::string &serverName);
 };
 
 #endif
