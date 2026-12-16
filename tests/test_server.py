@@ -23,6 +23,10 @@ group is also skipped while a command it needs is not implemented yet
 marked "(review)" check what was asked in those PR reviews, and fail until
 the fixes land.
 
+The multiple-client tests (#26) have 10 clients talking at once, and a
+client that stops reading while another floods the channel: the server
+must keep serving everyone else and clean up when that client drops.
+
 Everything runs twice: once normally, then with the server under valgrind
 (memory leaks, memory errors, sockets left open). Full logs of every server
 run are saved in tests/.logs/.
@@ -42,6 +46,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -1717,6 +1722,102 @@ class TestPrivmsgReview(ChannelTestCase):
         self.assertEqual(self.expect_msg(b, "PRIVMSG")[1][0], "prb2")
 
 
+class TestMultipleClients(ChannelTestCase):
+    """many clients at once, slow clients, disconnects (#26)"""
+    title = "Multiple clients"
+    commands = ("JOIN", "PRIVMSG")
+
+    CLIENTS = 10
+    # 10000 x ~480 bytes = ~4.8 MB: more than the kernel can buffer between
+    # the server and a client that never reads (Linux caps the send buffer
+    # at 4 MB by default), so part of it must wait in the server's queue.
+    FLOOD_LINES = 10000
+
+    def slow_client(self, nick, channel):
+        """A registered member of `channel` that will never read again.
+        Its tiny receive buffer fills up fast, so the server's send()
+        to it soon stops accepting data."""
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s.settimeout(TIMEOUT)
+        s.connect(("127.0.0.1", self.server.port))
+        self.sockets.append(s)
+        self.send(s, "PASS " + PASSWORD, "NICK " + nick, "USER %s 0 * :Slow" % nick)
+        self.expect(s, "004")
+        self.join(s, channel)
+        return s
+
+    def flood(self, sock, channel):
+        """Send FLOOD_LINES channel messages as fast as possible. Fails
+        (timeout) if the server stops reading from `sock`."""
+        sock.settimeout(TIMEOUT * 5)
+        sock.sendall(b"".join(b"PRIVMSG %s :%05d %s\r\n" % (channel.encode(), i, b"x" * 440)
+                              for i in range(self.FLOOD_LINES)))
+
+    def assert_all_silent(self, socks):
+        """Nothing more arrives on any of `socks` (one shared wait)."""
+        time.sleep(QUIET)
+        for sock in socks:
+            raw = self.read_line(sock, 0.05)
+            self.assertIsNone(raw, "unexpected extra message %r" % raw)
+
+    def test_channel_chat(self):
+        """10 members all talk at once: each gets the 9 others, in order"""
+        nicks = ["mcc%d" % i for i in range(self.CLIENTS)]
+        socks = self.channel("#mc1", *nicks)
+        for nick, sock in zip(nicks, socks):
+            self.send(sock, "PRIVMSG #mc1 :hello from %s" % nick, "PRIVMSG #mc1 :bye from %s" % nick)
+        for nick, sock in zip(nicks, socks):
+            got = {}
+            for _ in range(2 * (self.CLIENTS - 1)):
+                source, params = self.expect_msg(sock, "PRIVMSG")
+                got.setdefault(source.split("!")[0], []).append(params[1])
+            self.assertEqual(sorted(got), sorted(set(nicks) - {nick}), "%s: senders" % nick)
+            for sender, texts in got.items():
+                self.assertEqual(texts, ["hello from " + sender, "bye from " + sender],
+                                 "%s: messages from %s" % (nick, sender))
+        self.assert_all_silent(socks)
+
+    def test_private_messages(self):
+        """10 clients each message all 9 others: every message arrives once"""
+        nicks = ["mcp%d" % i for i in range(self.CLIENTS)]
+        socks = [self.register(nick, user=nick) for nick in nicks]
+        for nick, sock in zip(nicks, socks):
+            self.send(sock, *["PRIVMSG %s :%s to %s" % (to, nick, to) for to in nicks if to != nick])
+        for nick, sock in zip(nicks, socks):
+            got = sorted(self.expect_msg(sock, "PRIVMSG")[1][1] for _ in range(self.CLIENTS - 1))
+            self.assertEqual(got, sorted("%s to %s" % (frm, nick) for frm in nicks if frm != nick))
+        self.assert_all_silent(socks)
+
+    def test_slow_client_does_not_block_others(self):
+        """member stops reading during a flood: others still served"""
+        a, c = self.channel("#mc3", "mca3", "mcc3")
+        self.slow_client("mcs3", "#mc3")
+        self.drain(a, c)
+        self.flood(a, "#mc3")
+        # c gets the whole flood, in order, although mcs3 never reads.
+        for i in range(self.FLOOD_LINES):
+            text = self.expect_msg(c, "PRIVMSG")[1][1]
+            self.assertTrue(text.startswith("%05d " % i), "message %d: got %r" % (i, text[:10]))
+        # New clients are still accepted and served right away.
+        d = self.register("mcd3")
+        self.send(d, "PRIVMSG mcc3 :still alive")
+        self.assertEqual(self.expect_msg(c, "PRIVMSG")[1], ["mcc3", "still alive"])
+
+    def test_slow_client_disconnects_with_output_queued(self):
+        """slow member leaves with unsent output: cleaned up, others told"""
+        a, c = self.channel("#mc4", "mca4", "mcc4")
+        s = self.slow_client("mcs4", "#mc4")
+        self.drain(a, c)
+        self.flood(a, "#mc4")
+        self.drain(c)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        s.close()               # RST: the server's queued output can't be sent
+        self.assertTrue(self.expect_msg(c, "QUIT")[0].startswith("mcs4!"))
+        self.assertEqual(sorted(self.join(self.register("mcd4"), "#mc4")),
+                         ["@mca4", "mcc4", "mcd4"], "mcs4 left the channel")
+
+
 class TestShutdown(unittest.TestCase):
     """SIGINT exits 0 and frees everything"""
     title = "Shutdown"
@@ -1746,7 +1847,7 @@ TEST_CLASSES = [TestArguments, TestConnections, TestInputBuffering, TestLineLimi
                 TestJoinPart, TestChannelMode, TestInvite, TestTopic, TestKick, TestPrivmsg,
                 TestQuitOnDisconnect,
                 TestChannelModeReview, TestInviteReview, TestPrivmsgReview,
-                TestShutdown]
+                TestMultipleClients, TestShutdown]
 
 
 # ===========================================================================
