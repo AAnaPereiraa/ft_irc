@@ -441,7 +441,7 @@ void Server::notifyDisconnect(Client &departing)
 		const std::string line = ":" + departing.getNickname() + "!" + departing.getUsername() + "@" + departing.getHostname() + " QUIT :Client disconnected";
 		if (line.size() > MAX_LINE_LEN - 2)
 		{
-			std::cerr << "disconnectClient: QUIT line is too long" << std::endl;
+			std::cerr << "notifyDisconnect: QUIT line is too long" << std::endl;
 			return;
 		}
 
@@ -451,7 +451,7 @@ void Server::notifyDisconnect(Client &departing)
 	catch (const std::exception &e)
 	{
 		// Cleanup must continue even if a notification cannot be queued.
-		std::cerr << "disconnectClient: QUIT notification failed: " << e.what() << std::endl;
+		std::cerr << "notifyDisconnect: QUIT notification failed: " << e.what() << std::endl;
 	}
 }
 
