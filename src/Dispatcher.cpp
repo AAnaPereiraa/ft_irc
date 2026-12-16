@@ -30,7 +30,7 @@ static const CommandEntry commands[] = {
     {"KICK", 0},
     {"INVITE", 0},
     {"TOPIC", 0},
-    {"MODE", 0}
+    {"MODE", ChannelHandler::handleMode}
 };
 
 static const CommandEntry *findCommand(const std::string &name)
