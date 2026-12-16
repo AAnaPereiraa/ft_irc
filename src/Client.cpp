@@ -119,8 +119,9 @@ size_t Client::bufferSize() const
 
 void Client::queueMessage(const std::string &msg)
 {
-	_outBuffer += msg;
-	_outBuffer += "\r\n";
+    std::string completeMessage(msg);
+    completeMessage += "\r\n";
+    _outBuffer += completeMessage;
 }
 
 bool Client::hasPendingOutput() const

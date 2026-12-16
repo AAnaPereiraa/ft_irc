@@ -1,6 +1,9 @@
 #include "Server.hpp"
 #include "Client.hpp"
 #include "Command.hpp"
+#include "Dispatcher.hpp"
+#include "Reply.hpp"
+#include "Channel.hpp"
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -12,6 +15,10 @@
 #include <cerrno>
 #include <iostream>
 #include <stdexcept>
+#include <memory>
+#include <utility>
+#include <set>
+#include <ctime>
 
 // ---------------------------------------------------------------------------
 // Signals
@@ -58,12 +65,29 @@ static void installSignalHandlers()
 // Construction / destruction
 // ---------------------------------------------------------------------------
 
+// Start time in UTC, for 003 RPL_CREATED.
+static std::string currentDate()
+{
+	char		buffer[64];
+	std::time_t	now = std::time(NULL);
+	std::tm		*utc = std::gmtime(&now);
+
+	if (utc == NULL || std::strftime(buffer, sizeof(buffer), "%a %b %d %Y at %H:%M:%S UTC", utc) == 0)
+		return "unknown";
+	return buffer;
+}
+
 Server::Server(int port, const std::string &password)
-	: _port(port), _password(password), _listenFd(-1)
+	: _port(port), _password(password), _listenFd(-1),
+	  _serverName("ircserv"), _version("ircserv-1.0"), _creationDate(currentDate())
 {}
 
 Server::~Server()
 {
+	// Server owns the channels; delete them before deleting their clients.
+    for (std::map<std::string, Channel *>::iterator it = _channels.begin(); it != _channels.end(); ++it)
+    	delete it->second;
+    _channels.clear();
 	for (std::map<int, Client *>::iterator it = _clients.begin(); it != _clients.end(); ++it)
 	{
 		close(it->first);
@@ -312,9 +336,9 @@ bool Server::readFromClient(size_t index)
 	std::string line;
 	while (client->extractLine(line))
 		handleLine(*client, line);
-	// TODO(command dispatch issue): once commands can disconnect a client
-	// (QUIT, failed PASS...), stop this loop and return false when that
-	// happens -- `client` would point to deleted memory.
+	// TODO(QUIT): no handler disconnects a client yet. Once QUIT does,
+	// stop this loop and return false when it happens -- `client` would
+	// point to deleted memory.
 
 	// 3. Whatever is left is an incomplete line, kept for the next recv().
 	//    A valid line is at most 512 bytes including "\r\n", so a leftover
@@ -339,16 +363,31 @@ void Server::handleLine(Client &client, const std::string &line)
 	Command					cmd;
 	Command::ParseStatus	status = Command::parse(line, cmd);
 
-	// TODO(command dispatch issue): send the matching numeric error
-	// (e.g. 417 ERR_INPUTTOOLONG) and execute the command.
+	// A line over 510 characters (+ CRLF) gets 417. RFC 2812 has no
+	// numeric for the other parse errors, so they are only logged.
+	if (status == Command::PARSE_LINE_TOO_LONG)
+	{
+		try
+		{
+			sendToClient(client, Reply::numeric(_serverName, client, "417", "", "Input line was too long"));
+		}
+		catch (const std::exception &e)
+		{
+			std::cerr << "[fd " << client.getFd() << "] 417 not sent: " << e.what() << std::endl;
+		}
+		return;
+	}
 	if (status != Command::PARSE_SUCCESS)
 	{
 		std::cout << "[fd " << client.getFd() << "] parse error (" << status
 				  << "): " << line << std::endl;
 		return;
 	}
-	std::cout << "[fd " << client.getFd() << "] command: " << cmd.getName()
-			  << " (" << cmd.getParams().size() << " params)" << std::endl;
+
+	// Runs the handler; every reply is queued with sendToClient() and sent
+	// when poll() reports POLLOUT. dispatch() catches handler exceptions.
+	bool accepted;
+	Dispatcher::dispatch(*this, client, cmd, _serverName, _version, _creationDate, accepted);
 }
 
 // Queues a message for a client and asks poll() to report when its socket
@@ -406,8 +445,48 @@ bool Server::flushClient(size_t index)
 	return true;
 }
 
+void Server::notifyDisconnect(Client &departing)
+{
+	if (!departing.isRegistered())
+		return;
+
+	try
+	{
+		// Collect each recipient once, even when multiple channels are shared.
+		std::set<Client *> recipients;
+		for (std::map<std::string, Channel *>::const_iterator channelIt = _channels.begin(); channelIt != _channels.end(); ++channelIt)
+		{
+			Channel &channel = *channelIt->second;
+			if (!channel.hasMember(departing))
+				continue;
+
+			const std::set<Client *> &members = channel.getMembers();
+			for (std::set<Client *>::const_iterator memberIt = members.begin(); memberIt != members.end(); ++memberIt)
+			{
+				if (*memberIt != &departing)
+					recipients.insert(*memberIt);
+			}
+		}
+
+		// Reserve two bytes for the CRLF appended by queueMessage().
+		const std::string line = ":" + departing.getNickname() + "!" + departing.getUsername() + "@" + departing.getHostname() + " QUIT :Client disconnected";
+		if (line.size() > MAX_LINE_LEN - 2)
+		{
+			std::cerr << "notifyDisconnect: QUIT line is too long" << std::endl;
+			return;
+		}
+
+		for (std::set<Client *>::iterator recipientIt = recipients.begin(); recipientIt != recipients.end(); ++recipientIt)
+			sendToClient(**recipientIt, line);
+	}
+	catch (const std::exception &e)
+	{
+		// Cleanup must continue even if a notification cannot be queued.
+		std::cerr << "notifyDisconnect: QUIT notification failed: " << e.what() << std::endl;
+	}
+}
+
 // Closes the client's socket, frees the Client and removes its poll entry.
-// TODO(disconnection issue): remove the client from channels and notify them.
 void Server::disconnectClient(size_t index)
 {
 	const int fd = _pollFds[index].fd;
@@ -415,6 +494,25 @@ void Server::disconnectClient(size_t index)
 	std::map<int, Client *>::iterator it = _clients.find(fd);
 	if (it != _clients.end())
 	{
+		notifyDisconnect(*it->second);
+
+		// Remove memberships before deleting the client to avoid dangling pointers.
+		// Delete channels that become empty.
+        std::map<std::string, Channel *>::iterator channelIt = _channels.begin();
+
+        while (channelIt != _channels.end())
+        {
+			// Advance before erasing: erase invalidates the current iterator.
+            std::map<std::string, Channel *>::iterator current = channelIt++;
+            Channel *channel = current->second;
+			channel->removeInvitation(*it->second);
+
+            if (channel->removeMember(*it->second) && channel->isEmpty())
+            {
+                delete channel;
+                _channels.erase(current);
+            }
+        }
 		delete it->second;
 		_clients.erase(it);
 	}
@@ -443,7 +541,7 @@ int Server::getListenFd() const
 	return _listenFd;
 }
 
-static bool sameNickname(const std::string &first, const std::string &second)
+static bool sameAsciiCase(const std::string &first, const std::string &second)
 {
     if (first.size() != second.size())
         return (false);
@@ -464,6 +562,37 @@ static bool sameNickname(const std::string &first, const std::string &second)
     return (true);
 }
 
+static unsigned char foldChannelCharacter(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return (c + ('a' - 'A'));
+
+    if (c == '[')
+        return ('{');
+    if (c == ']')
+        return ('}');
+    if (c == '\\')
+        return ('|');
+    if (c == '~')
+        return ('^');
+
+    return (c);
+}
+
+static bool sameChannelName(const std::string &first, const std::string &second)
+{
+    if (first.size() != second.size())
+        return (false);
+
+    for (std::string::size_type i = 0; i < first.size(); ++i)
+    {
+        if (foldChannelCharacter(static_cast<unsigned char>(first[i]))
+            != foldChannelCharacter(static_cast<unsigned char>(second[i])))
+            return (false);
+    }
+    return (true);
+}
+
 Client *Server::findClientByNick(const std::string &nick) const
 {
     for (std::map<int, Client *>::const_iterator it = _clients.begin();
@@ -471,8 +600,103 @@ Client *Server::findClientByNick(const std::string &nick) const
     {
         Client *client = it->second;
 
-        if (client->hasNickname() && sameNickname(client->getNickname(), nick))
+        if (client->hasNickname() && sameAsciiCase(client->getNickname(), nick))
             return (client);
     }
     return (NULL);
+}
+
+Channel *Server::findChannelByName(const std::string &name) const
+{
+    for (std::map<std::string, Channel *>::const_iterator it = _channels.begin();
+         it != _channels.end(); ++it)
+    {
+        if (sameChannelName(it->first, name))
+            return (it->second);
+    }
+    return (NULL);
+}
+
+std::vector<Channel *> Server::getChannelsForClient(Client &client) const
+{
+    std::vector<Channel *> channels;
+
+    for (std::map<std::string, Channel *>::const_iterator it = _channels.begin(); it != _channels.end(); ++it)
+    {
+        if (it->second->hasMember(client))
+            channels.push_back(it->second);
+    }
+
+    return (channels);
+}
+
+Channel *Server::createChannel(const std::string &name)
+{
+    if (findChannelByName(name) != NULL)
+        return (NULL);
+
+    std::auto_ptr<Channel> channel(new Channel(name));
+
+    if (!_channels.insert(std::make_pair(name, channel.get())).second)
+        return (NULL);
+
+    return (channel.release());
+}
+
+bool Server::removeEmptyChannel(const std::string &name)
+{
+    for (std::map<std::string, Channel *>::iterator it = _channels.begin();
+         it != _channels.end(); ++it)
+    {
+        if (sameChannelName(it->first, name))
+        {
+            if (!it->second->isEmpty())
+                return (false);
+
+            delete it->second;
+            _channels.erase(it);
+            return (true);
+        }
+    }
+    return (false);
+}
+
+Channel *Server::findSafeChannelByShortName(const std::string &shortName, bool &ambiguous) const
+{
+    ambiguous = false;
+    Channel *match = NULL;
+
+    for (std::map<std::string, Channel *>::const_iterator it = _channels.begin(); it != _channels.end(); ++it)
+    {
+        const std::string &name = it->first;
+
+        if (name.size() <= 6 || name[0] != '!')
+            continue;
+
+        bool validId = true;
+
+        for (std::string::size_type i = 1; i <= 5; ++i)
+        {
+            char c = name[i];
+
+            if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+            {
+                validId = false;
+                break;
+            }
+        }
+
+        if (!validId || !sameChannelName(name.substr(6), shortName))
+            continue;
+
+        if (match != NULL)
+        {
+            ambiguous = true;
+            return (NULL);
+        }
+
+        match = it->second;
+    }
+
+    return (match);
 }

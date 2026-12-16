@@ -7,6 +7,7 @@
 # include <poll.h>
 
 class Client;
+class Channel;
 
 // Max IRC message length, "\r\n" included (RFC 2812, section 2.3).
 static const size_t	MAX_LINE_LEN = 512;
@@ -18,11 +19,19 @@ class Server
 		std::string				_password;
 		int						_listenFd;	// -1 while no socket is open
 
+		// Shown in replies: the prefix of every numeric, and 002-004.
+		std::string				_serverName;
+		std::string				_version;
+		std::string				_creationDate;	// set when the Server is built
+
 		// The single poll set: index 0 is the listening socket,
 		// every other entry is a client socket.
 		std::vector<pollfd>		_pollFds;
 		// Every connected client, by socket fd. The Server owns them.
 		std::map<int, Client *>	_clients;
+
+		// Server owns the channels stored here.
+		std::map<std::string, Channel *> _channels;
 
 		// The server owns _listenFd: a copy would close the same fd twice.
 		// Declared private and never implemented to forbid copying (C++98).
@@ -34,6 +43,7 @@ class Server
 
 		void	acceptClients();
 		bool	readFromClient(size_t index);
+		void	notifyDisconnect(Client &departing);
 		void	disconnectClient(size_t index);
 		void	handleLine(Client &client, const std::string &line);
 
@@ -60,7 +70,23 @@ class Server
 
 		// Used for nickname collision checks and message recipient lookup.
 		// Returns NULL if not found; the caller must exclude itself when needed.
-		Client *findClientByNick(const std::string &nick) const;
+		Client				*findClientByNick(const std::string &nick) const;
+
+		// Finds a channel by name using ASCII case-insensitive comparison.
+		Channel				*findChannelByName(const std::string &name) const;
+		// Creates a channel; returns NULL if the name is already in use.
+		// The caller must validate the name.
+		Channel				*createChannel(const std::string &name);
+		// Deletes an empty channel; returns false if missing or not empty.
+		// Any pointers to a deleted channel become invalid.
+		bool				removeEmptyChannel(const std::string &name);
+		// Returns non-owning pointers to channels containing client.
+		// Pointers become invalid when their channels are deleted.
+		std::vector<Channel *> getChannelsForClient(Client &client) const;
+		// Finds a safe channel by short name, without the leading '!'.
+		// Returns NULL if none exists or if multiple channels match.
+		// Sets ambiguous to true when multiple channels match.
+		Channel				*findSafeChannelByShortName(const std::string &shortName, bool &ambiguous) const;
 };
 
 #endif
