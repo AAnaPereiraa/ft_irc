@@ -18,6 +18,8 @@ lines mixed with good ones must all give the right replies, in order.
 The registration tests (ReplyTestCase) read the numeric replies.
 PING/PONG tests check responses, validation and line limits after dispatch.
 Explicit QUIT tests check reasons, disconnection, recipients and line limits.
+Flush-before-close tests check that replies already queued still reach a
+client that QUITs or half-closes its connection (nc -N) before it is closed.
 
 The channel and message tests (ChannelTestCase: JOIN, PART, MODE, INVITE,
 TOPIC, KICK, PRIVMSG, NOTICE, and the QUIT sent to channel members when a
@@ -1761,6 +1763,101 @@ class TestExplicitQuit(ChannelTestCase):
         self.assert_no_reply(a)
 
 
+class TestFlushBeforeClose(ChannelTestCase):
+    """replies queued before QUIT / end of input are sent before closing (#67)"""
+    title = "Flush before close"
+
+    def half_close(self, sock):
+        """The client sends nothing more but keeps reading (nc -N)."""
+        sock.shutdown(socket.SHUT_WR)
+
+    def test_half_close_after_ping(self):
+        """PING, then SHUT_WR: PONG arrives, then the server closes"""
+        s = self.connect()
+        s.sendall(b"PING :halfclose\r\n")
+        self.half_close(s)
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv PONG ircserv :halfclose\r\n")
+        self.assert_closed_by_server(s)
+
+    def test_half_close_after_registration(self):
+        """PASS/NICK/USER, then SHUT_WR: 001-004 arrive"""
+        s = self.connect()
+        s.sendall(b"PASS testpass\r\nNICK fbc2\r\nUSER fbc2 0 * :X\r\n")
+        self.half_close(s)
+        self.assertEqual(self.codes_until(s, "004"), ["001", "002", "003", "004"])
+        self.assert_closed_by_server(s)
+
+    def test_unfinished_line_dropped_on_half_close(self):
+        """SHUT_WR in the middle of a line: that line is not run"""
+        s = self.connect()
+        s.sendall(b"PING :done\r\nPING :unfinished")
+        self.half_close(s)
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv PONG ircserv :done\r\n")
+        self.assertIsNone(self.read_line(s, QUIET), "unfinished line was run")
+        self.assert_closed_by_server(s)
+
+    def test_replies_before_quit_sent(self):
+        """PING + QUIT in one packet: PONG, then ERROR, then close"""
+        s = self.register("fbc4")
+        self.send(s, "PING :first", "QUIT :bye")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv PONG ircserv :first\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT), b"ERROR :Closing Link: 127.0.0.1 (bye)\r\n")
+        self.assert_closed_by_server(s)
+
+    def test_quit_error_line(self):
+        """QUIT gets ERROR: default reason, and a long reason fits 512 bytes"""
+        s = self.connect()
+        self.send(s, "QUIT")
+        self.assertEqual(self.read_line(s, TIMEOUT),
+                         b"ERROR :Closing Link: 127.0.0.1 (Client disconnected)\r\n")
+        self.assert_closed_by_server(s)
+        s = self.connect()
+        self.send(s, "QUIT :" + "r" * 500)
+        raw = self.read_line(s, TIMEOUT)
+        self.assertIsNotNone(raw, "no ERROR line")
+        self.assertEqual(self.parse(raw)[0], "ERROR")     # parse checks <= 512
+        self.assertTrue(raw.endswith(b"r)\r\n"), raw[-20:])
+        self.assert_closed_by_server(s)
+
+    def test_members_told_on_half_close(self):
+        """a member half-closes: the others get its QUIT once"""
+        a, b = self.channel("#fbc6", "fbc6a", "fbc6b")
+        self.join(a, "#fbc6x")
+        self.join(b, "#fbc6x")
+        self.drain(a, b)
+        self.half_close(b)
+        source, params = self.expect_msg(a, "QUIT")
+        self.assertTrue(source.startswith("fbc6b!"), source)
+        self.assertEqual(params, ["Client disconnected"])
+        self.assert_no_reply(a)
+        self.assert_closed_by_server(b)
+
+    def test_nick_free_right_after_quit(self):
+        """after QUIT the nick can be taken again at once"""
+        a = self.register("fbc7")
+        self.send(a, "QUIT :bye")
+        self.register("fbc7")
+
+    def test_leaving_client_never_reads(self):
+        """half-closed client with ~1 MB queued that never reads: others served"""
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s.settimeout(TIMEOUT * 5)
+        s.connect(("127.0.0.1", self.server.port))
+        self.sockets.append(s)
+        s.sendall(("PASS %s\r\nNICK fbc8\r\nUSER fbc8 0 * :X\r\n" % PASSWORD).encode()
+                  + b"".join(b"PING :%s\r\n" % (b"p" * 480) for _ in range(2500)))
+        self.half_close(s)
+        time.sleep(QUIET)
+        # It is leaving: its nick is no longer known, and it gets nothing new.
+        b = self.register("fbc8b")
+        self.send(b, "PRIVMSG fbc8 :are you there?")
+        self.assertEqual(self.expect(b, "401")[1], "fbc8")
+        self.assert_server_alive()
+        # tearDown closes it: the server must then drop it (checked by
+        # valgrind at the end of the class: no leak, no socket left open).
+
+
 class TestFragmentedInput(ChannelTestCase):
     """commands split across packets or glued in one (#25)"""
     title = "Fragmented input"
@@ -2530,7 +2627,8 @@ class TestShutdown(unittest.TestCase):
 TEST_CLASSES = [TestArguments, TestConnections, TestInputBuffering, TestLineLimit,
                 TestRegistration, TestPingPong, TestParseErrors, TestRegistrationReview,
                 TestJoinPart, TestChannelMode, TestInvite, TestTopic, TestKick, TestPrivmsg,
-                TestQuitOnDisconnect, TestExplicitQuit, TestFragmentedInput,
+                TestQuitOnDisconnect, TestExplicitQuit, TestFlushBeforeClose,
+                TestFragmentedInput,
                 TestChannelModeReview, TestInviteReview, TestPrivmsgReview,
                 TestRegistrationEdges, TestNickChange, TestChannelEdges, TestMessageEdges,
                 TestMultipleClients, TestStress, TestShutdown]

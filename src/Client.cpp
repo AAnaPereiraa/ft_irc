@@ -84,11 +84,21 @@ const std::string &Client::getQuitReason() const
     return (_quitReason);
 }
 
+void Client::startClosing()
+{
+    _closing = true;
+}
+
+bool Client::isClosing() const
+{
+    return (_closing);
+}
+
 Client::Client(int fd, const std::string &hostname)
     : _fd(fd), _hostname(hostname), _inBuffer(), _outBuffer(),
       _nickname(), _username(), _realName(), _passwordAccepted(false),
       _hasUserInfo(false), _registered(false), _quitReason(),
-      _quitRequested(false)
+      _quitRequested(false), _closing(false)
 {}
 
 // The Server closes the fd, so the Client does not.
