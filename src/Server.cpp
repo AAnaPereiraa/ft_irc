@@ -332,13 +332,19 @@ bool Server::readFromClient(size_t index)
 	Client *client = _clients[fd];
 	client->appendToBuffer(buffer, static_cast<size_t>(bytes));
 
-	// 2. Extract every complete line currently in the buffer.
+	// 2. Process every complete line currently in the buffer.
 	std::string line;
 	while (client->extractLine(line))
+	{
 		handleLine(*client, line);
-	// TODO(QUIT): no handler disconnects a client yet. Once QUIT does,
-	// stop this loop and return false when it happens -- `client` would
-	// point to deleted memory.
+
+		// QUIT is handled after dispatch, before processing another line.
+		if (client->hasQuitRequest())
+		{
+			disconnectClient(index, client->getQuitReason());
+			return false;
+		}
+	}
 
 	// 3. Whatever is left is an incomplete line, kept for the next recv().
 	//    A valid line is at most 512 bytes including "\r\n", so a leftover
@@ -445,7 +451,7 @@ bool Server::flushClient(size_t index)
 	return true;
 }
 
-void Server::notifyDisconnect(Client &departing)
+void Server::notifyDisconnect(Client &departing, const std::string &reason)
 {
 	if (!departing.isRegistered())
 		return;
@@ -468,13 +474,21 @@ void Server::notifyDisconnect(Client &departing)
 			}
 		}
 
-		// Reserve two bytes for the CRLF appended by queueMessage().
-		const std::string line = ":" + departing.getNickname() + "!" + departing.getUsername() + "@" + departing.getHostname() + " QUIT :Client disconnected";
-		if (line.size() > MAX_LINE_LEN - 2)
-		{
-			std::cerr << "notifyDisconnect: QUIT line is too long" << std::endl;
-			return;
-		}
+        const std::string prefix = ":" + departing.getNickname() + "!" + departing.getUsername() + "@" + departing.getHostname();
+        const std::string command = " QUIT :";
+
+        if (prefix.size() + command.size() > MAX_LINE_LEN - 2)
+        {
+            std::cerr << "notifyDisconnect: QUIT prefix is too long" << std::endl;
+            return;
+        }
+
+        std::string line = prefix + command;
+        const std::string::size_type maxReason = MAX_LINE_LEN - 2 - line.size();
+
+        line.append(reason, 0, maxReason);
+        if (reason.size() > maxReason)
+            std::cerr << "notifyDisconnect: QUIT reason truncated" << std::endl;
 
 		for (std::set<Client *>::iterator recipientIt = recipients.begin(); recipientIt != recipients.end(); ++recipientIt)
 			sendToClient(**recipientIt, line);
@@ -489,12 +503,17 @@ void Server::notifyDisconnect(Client &departing)
 // Closes the client's socket, frees the Client and removes its poll entry.
 void Server::disconnectClient(size_t index)
 {
+	disconnectClient(index, "Client disconnected");
+}
+
+void Server::disconnectClient(size_t index, const std::string &reason)
+{
 	const int fd = _pollFds[index].fd;
 
 	std::map<int, Client *>::iterator it = _clients.find(fd);
 	if (it != _clients.end())
 	{
-		notifyDisconnect(*it->second);
+		notifyDisconnect(*it->second, reason);
 
 		// Remove memberships before deleting the client to avoid dangling pointers.
 		// Delete channels that become empty.

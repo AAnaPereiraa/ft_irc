@@ -20,8 +20,8 @@ struct CommandEntry
 };
 
 static bool handlePing(Server &server, Client &client, const Command &command, const std::string &serverName);
-
 static bool handlePong(Server &server, Client &client, const Command &command, const std::string &serverName);
+static bool handleQuit(Server &server, Client &client, const Command &command, const std::string &serverName);
 
 static const CommandEntry commands[] = {
     {"PASS", Registration::handlePass},
@@ -29,7 +29,7 @@ static const CommandEntry commands[] = {
     {"USER", Registration::handleUser},
     {"PING", handlePing},
     {"PONG", handlePong},
-    {"QUIT", 0},
+    {"QUIT", handleQuit},
     {"NOTICE", MessageHandler::handleNotice},
     {"JOIN", ChannelHandler::handleJoin},
     {"PART", ChannelHandler::handlePart},
@@ -135,6 +135,20 @@ static bool handlePong(Server &server, Client &client,
 {
     // Server-initiated heartbeat is outside this project's scope.
     return (validatePingPong(server, client, command, serverName));
+}
+
+static bool handleQuit(Server &, Client &client, const Command &command, const std::string &)
+{
+    const std::vector<std::string> &params = command.getParams();
+
+    // requestQuit uses the default reason when the string is empty.
+    if (params.empty())
+        client.requestQuit("");
+    else
+        client.requestQuit(params[0]);
+
+    // The Server disconnects the client after dispatch returns.
+    return (true);
 }
 
 static const CommandEntry *findCommand(const std::string &name)

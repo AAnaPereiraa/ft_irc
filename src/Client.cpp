@@ -68,10 +68,27 @@ bool Client::tryCompleteRegistration()
     return true;
 }
 
+void Client::requestQuit(const std::string &reason)
+{
+    _quitReason = reason.empty() ? "Client disconnected" : reason;
+    _quitRequested = true;
+}
+
+bool Client::hasQuitRequest() const
+{
+    return (_quitRequested);
+}
+
+const std::string &Client::getQuitReason() const
+{
+    return (_quitReason);
+}
+
 Client::Client(int fd, const std::string &hostname)
     : _fd(fd), _hostname(hostname), _inBuffer(), _outBuffer(),
       _nickname(), _username(), _realName(), _passwordAccepted(false),
-      _hasUserInfo(false), _registered(false)
+      _hasUserInfo(false), _registered(false), _quitReason(),
+      _quitRequested(false)
 {}
 
 // The Server closes the fd, so the Client does not.
