@@ -15,24 +15,25 @@ The fragmented input tests (#25) go further now that the server replies:
 commands cut across several packets, many commands glued in one, and bad
 lines mixed with good ones must all give the right replies, in order.
 
-The registration tests (ReplyTestCase) read the numeric replies. While the
-server does not answer yet (dispatcher not wired, #24) they are skipped
-with a visible reason, and run by themselves once it does.
-
+The registration tests (ReplyTestCase) read the numeric replies.
 PING/PONG tests check responses, validation and line limits after dispatch.
 Explicit QUIT tests check reasons, disconnection, recipients and line limits.
 
 The channel and message tests (ChannelTestCase: JOIN, PART, MODE, INVITE,
-TOPIC, KICK, PRIVMSG, NOTICE, PRs #42-#48, and the QUIT sent to channel
-members when a client disconnects, PR #53) work the same way, and each
-group is also skipped while a command it needs is not implemented yet
-(the command gets no reply), naming the PR that brings it. The groups
-marked "(review)" check what was asked in those PR reviews, and fail until
-the fixes land.
+TOPIC, KICK, PRIVMSG, NOTICE, and the QUIT sent to channel members when a
+client disconnects) work the same way. The groups marked "(review)" check
+what was asked in PR reviews. The "edge cases" groups cover the corners:
+odd but valid input, limits, nick changes seen by channel members,
+operators losing their status, and so on.
+
+Nothing is ever skipped: every command is implemented, so a test that
+cannot run is a failure. Each test also has a time limit (TEST_LIMIT), so
+a test that hangs fails by itself and the run always reaches the summary.
 
 The multiple-client tests (#26) have 10 clients talking at once, and a
 client that stops reading while another floods the channel: the server
-must keep serving everyone else and clean up when that client drops.
+must keep serving everyone else and clean up when that client drops. The
+stress group has 30 clients in 5 channels quit, reset and vanish together.
 
 Everything runs twice: once normally, then with the server under valgrind
 (memory leaks, memory errors, sockets left open). Full logs of every server
@@ -82,15 +83,17 @@ PASS_NAME = "normal"
 USE_VALGRIND = False
 TIMEOUT = 3.0       # max wait for something that must happen
 QUIET = 0.3         # how long silence means "the server did NOT close it"
+TEST_LIMIT = 120    # seconds one test may take before it is failed
 
 
 def set_mode(valgrind):
-    global PASS_NAME, USE_VALGRIND, TIMEOUT, QUIET
+    global PASS_NAME, USE_VALGRIND, TIMEOUT, QUIET, TEST_LIMIT
     PASS_NAME = "valgrind" if valgrind else "normal"
     USE_VALGRIND = valgrind
     # valgrind makes the server ~10-50x slower, so give it more time.
     TIMEOUT = 15.0 if valgrind else 3.0
     QUIET = 1.0 if valgrind else 0.3
+    TEST_LIMIT = 600 if valgrind else 120
 
 
 # ===========================================================================
@@ -302,23 +305,24 @@ class Server:
                 time.sleep(0.05)
         raise AssertionError("server did not start listening\n" + self.output_tail())
 
-    def stop(self):
-        """SIGINT the server and check it shut down cleanly.
+    def stop(self, sig=signal.SIGINT):
+        """Signal the server (SIGINT = Ctrl+C by default) and check it shut
+        down cleanly.
 
         Returns a list of problems (empty = all good)."""
         problems = []
         if self.proc.poll() is not None:
             problems.append("server died during the tests (exit %d)" % self.proc.returncode)
         else:
-            self.proc.send_signal(signal.SIGINT)
+            self.proc.send_signal(sig)
             try:
                 self.proc.wait(timeout=TIMEOUT)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
-                problems.append("server ignored SIGINT and had to be killed")
+                problems.append("server ignored %s and had to be killed" % sig.name)
             if self.proc.returncode not in (0, 42):
-                problems.append("server exited with %d after SIGINT" % self.proc.returncode)
+                problems.append("server exited with %d after %s" % (self.proc.returncode, sig.name))
         self.log.close()
 
         if USE_VALGRIND and os.path.exists(self.vg_path):
@@ -390,6 +394,12 @@ class PrettyResult(unittest.TestResult):
     # -- unittest hooks --
     def startTest(self, test):
         super().startTest(test)
+        # Watchdog: a test that hangs fails with a clear message and the run
+        # goes on to the next test, so it always reaches the summary.
+        def too_slow(signum, frame):
+            raise TimeoutError("test still running after %ds (TEST_LIMIT)" % TEST_LIMIT)
+        signal.signal(signal.SIGALRM, too_slow)
+        signal.alarm(TEST_LIMIT)
         cls = type(test)
         if cls is not self.current_class:
             self.flush_memory()     # from the previous class's tearDownClass
@@ -398,6 +408,10 @@ class PrettyResult(unittest.TestResult):
             ui.write()
             ui.write("  %s  %s" % (ui.bold(group_title(cls)), ui.dim(doc[0] if doc else "")))
         self.started = time.time()
+
+    def stopTest(self, test):
+        signal.alarm(0)
+        super().stopTest(test)
 
     def addSuccess(self, test):
         super().addSuccess(test)
@@ -673,37 +687,11 @@ class TestLineLimit(IrcTestCase):
 
 
 class ReplyTestCase(IrcTestCase):
-    """Base for tests that read the server's replies.
-
-    Until the dispatcher is connected to the event loop (issue #24) the
-    server sends nothing back. setUpClass probes for that once: if a bare
-    "PASS" (which must always get 461) gets no answer, every test in the
-    class is skipped with a visible reason instead of failing. The tests
-    switch on by themselves as soon as the server starts replying."""
-
-    skip_reason = None
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        probe = socket.create_connection(("127.0.0.1", cls.server.port), timeout=TIMEOUT)
-        try:
-            probe.sendall(b"PASS\r\n")
-            probe.settimeout(5.0 if USE_VALGRIND else 1.5)
-            try:
-                answered = probe.recv(4096) != b""
-            except socket.timeout:
-                answered = False
-        finally:
-            probe.close()
-        cls.skip_reason = None if answered else \
-            "server sends no replies yet (dispatcher not wired, #24)"
+    """Base for tests that read the server's replies."""
 
     def setUp(self):
         super().setUp()
         self.inbox = {}             # socket -> bytes received, not yet split
-        if self.skip_reason:
-            self.skipTest(self.skip_reason)
 
     # --- reading replies ---------------------------------------------------
 
@@ -1121,59 +1109,10 @@ class TestRegistrationReview(ReplyTestCase):
 
 
 class ChannelTestCase(ReplyTestCase):
-    """Base for the channel and message tests (PRs #42-#48).
+    """Base for the channel and message tests.
 
     The server is shared by the whole class, so every test uses its own
-    nicks and channel names.
-
-    Each class lists the `commands` it needs. setUpClass registers a client
-    and sends each one without parameters: a command that is implemented
-    always answers (461, or 411 for PRIVMSG), one that is not yet stays
-    silent. If any is silent the class is skipped with the PR that brings
-    it, so the groups switch on one by one as the PRs are merged."""
-
-    commands = ()
-    PULL_REQUESTS = {"JOIN": 43, "PART": 43, "MODE": 44, "INVITE": 45,
-                     "TOPIC": 46, "KICK": 47, "PRIVMSG": 48}
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        if cls.skip_reason:
-            return
-        missing = cls.missing_commands()
-        if missing:
-            cls.skip_reason = "%s not implemented yet (%s)" % (
-                ", ".join(missing),
-                ", ".join(sorted(set("#%d" % cls.PULL_REQUESTS[c] for c in missing))))
-
-    @classmethod
-    def missing_commands(cls):
-        """Commands of cls.commands that get no reply from the server."""
-        wait = 5.0 if USE_VALGRIND else 1.5
-        probe = socket.create_connection(("127.0.0.1", cls.server.port), timeout=TIMEOUT)
-        try:
-            probe.sendall(("PASS %s\r\nNICK zzprobe\r\nUSER zzprobe 0 * :Probe\r\n"
-                           % PASSWORD).encode())
-            received = b""
-            probe.settimeout(TIMEOUT)
-            while b" 004 " not in received:
-                chunk = probe.recv(4096)
-                if chunk == b"":
-                    raise AssertionError("probe client was not registered")
-                received += chunk
-            missing = []
-            for command in cls.commands:
-                probe.sendall(command.encode() + b"\r\n")
-                probe.settimeout(wait)
-                try:
-                    if probe.recv(4096) == b"":
-                        raise AssertionError("server closed the probe client")
-                except socket.timeout:
-                    missing.append(command)
-            return missing
-        finally:
-            probe.close()
+    nicks and channel names."""
 
     def send(self, sock, *lines):
         sock.sendall("".join(line + "\r\n" for line in lines).encode())
@@ -1233,7 +1172,6 @@ class ChannelTestCase(ReplyTestCase):
 class TestJoinPart(ChannelTestCase):
     """JOIN / PART and channel storage (PRs #42, #43)"""
     title = "Channels: JOIN / PART"
-    commands = ("JOIN", "PART")
 
     def test_join_creates_channel(self):
         """JOIN new channel -> JOIN, 353 @creator, 366"""
@@ -1342,7 +1280,6 @@ class TestJoinPart(ChannelTestCase):
 class TestChannelMode(ChannelTestCase):
     """MODE i, t, k, o, l (PR #44)"""
     title = "Channels: MODE"
-    commands = ("JOIN", "MODE")
 
     def test_mode_query(self):
         """MODE #chan -> 324"""
@@ -1478,7 +1415,6 @@ class TestChannelMode(ChannelTestCase):
 class TestInvite(ChannelTestCase):
     """INVITE (PR #45)"""
     title = "Channels: INVITE"
-    commands = ("JOIN", "MODE", "INVITE")
 
     def test_invite_to_invite_only(self):
         """operator invites: INVITE + 341, then JOIN works"""
@@ -1547,7 +1483,6 @@ class TestInvite(ChannelTestCase):
 class TestTopic(ChannelTestCase):
     """TOPIC (PR #46)"""
     title = "Channels: TOPIC"
-    commands = ("JOIN", "MODE", "TOPIC")
 
     def test_no_topic(self):
         """TOPIC query, no topic set -> 331"""
@@ -1623,7 +1558,6 @@ class TestTopic(ChannelTestCase):
 class TestKick(ChannelTestCase):
     """KICK (PR #47)"""
     title = "Channels: KICK"
-    commands = ("JOIN", "PART", "KICK")
 
     def test_kick(self):
         """KICK reaches every member, target is removed"""
@@ -1667,7 +1601,6 @@ class TestKick(ChannelTestCase):
 class TestPrivmsg(ChannelTestCase):
     """PRIVMSG / NOTICE (PR #48)"""
     title = "Messages: PRIVMSG / NOTICE"
-    commands = ("JOIN", "PRIVMSG")
 
     def test_privmsg_to_nick(self):
         """PRIVMSG nick: delivered with sender's prefix"""
@@ -1727,7 +1660,6 @@ class TestPrivmsg(ChannelTestCase):
 class TestQuitOnDisconnect(ChannelTestCase):
     """channel members are told when a client disconnects (PR #53, #49)"""
     title = "Channels: QUIT on disconnect"
-    commands = ("JOIN", "PART")
 
     def test_members_get_quit(self):
         """member disconnects: the others get QUIT from its prefix"""
@@ -1778,7 +1710,6 @@ class TestQuitOnDisconnect(ChannelTestCase):
 class TestExplicitQuit(ChannelTestCase):
     """QUIT commands close the client and notify shared channel members"""
     title = "Channels: explicit QUIT"
-    commands = ("JOIN",)
 
     def test_default_and_empty_reason(self):
         """QUIT without a reason or with an empty reason uses the default"""
@@ -1833,7 +1764,6 @@ class TestExplicitQuit(ChannelTestCase):
 class TestFragmentedInput(ChannelTestCase):
     """commands split across packets or glued in one (#25)"""
     title = "Fragmented input"
-    commands = ("PRIVMSG",)
 
     def send_pieces(self, sock, *pieces):
         """Each piece in its own TCP packet: no Nagle batching, and a pause
@@ -1921,7 +1851,6 @@ class TestFragmentedInput(ChannelTestCase):
 class TestChannelModeReview(ChannelTestCase):
     """asked in the review of #44"""
     title = "Channels: MODE (review)"
-    commands = ("JOIN", "MODE")
 
     def test_user_mode_not_channel_error(self):
         """MODE <own nick> +i: no 403"""
@@ -1950,7 +1879,6 @@ class TestChannelModeReview(ChannelTestCase):
 class TestInviteReview(ChannelTestCase):
     """asked in the review of #45"""
     title = "Channels: INVITE (review)"
-    commands = ("INVITE",)
 
     def test_long_channel_name_does_not_crash(self):
         """INVITE to a 480-char channel: error, server survives"""
@@ -1968,7 +1896,6 @@ class TestInviteReview(ChannelTestCase):
 class TestPrivmsgReview(ChannelTestCase):
     """asked in the review of #48"""
     title = "Messages (review)"
-    commands = ("PRIVMSG",)
 
     def test_no_such_nick_text(self):
         """401 text is "No such nick/channel" (RFC 2812)"""
@@ -1987,7 +1914,6 @@ class TestPrivmsgReview(ChannelTestCase):
 class TestMultipleClients(ChannelTestCase):
     """many clients at once, slow clients, disconnects (#26)"""
     title = "Multiple clients"
-    commands = ("JOIN", "PRIVMSG")
 
     CLIENTS = 10
     # 10000 x ~480 bytes = ~4.8 MB: more than the kernel can buffer between
@@ -2080,9 +2006,425 @@ class TestMultipleClients(ChannelTestCase):
                          ["@mca4", "mcc4", "mcd4"], "mcs4 left the channel")
 
 
+class TestRegistrationEdges(ReplyTestCase):
+    """registration corners: username rules, PASS order, limits, parsing"""
+    title = "Registration (edge cases)"
+
+    def test_username_rules(self):
+        """USER with '@' or 11+ chars -> 400; 10 chars accepted"""
+        for i, user in enumerate(("a@b", "abcdefghijk")):
+            with self.subTest(user=user):
+                s = self.connect()
+                s.sendall(("PASS testpass\r\nNICK reu%d\r\nUSER %s 0 * :X\r\n"
+                           % (i, user)).encode())
+                self.assertEqual(self.expect(s, "400")[1], "USER")
+                self.expect_none(s, "001")
+        s = self.connect()
+        s.sendall(b"PASS testpass\r\nNICK reu9\r\nUSER abcdefghij 0 * :X\r\n")
+        self.assertIn("!abcdefghij@", self.expect(s, "001")[-1])
+
+    def test_nick_and_user_need_password(self):
+        """NICK or USER before PASS -> 464 Password required"""
+        for line in (b"NICK rep1", b"USER rep1 0 * :X"):
+            with self.subTest(line=line):
+                s = self.connect()
+                s.sendall(line + b"\r\n")
+                self.assertEqual(self.expect(s, "464")[-1], "Password required")
+
+    def test_last_pass_wins(self):
+        """wrong then right PASS registers; right then wrong does not"""
+        s = self.connect()
+        s.sendall(b"PASS nope\r\nPASS testpass\r\nNICK rlp1\r\nUSER rlp1 0 * :X\r\n")
+        self.expect(s, "464")
+        self.expect(s, "001")
+        s = self.connect()
+        s.sendall(b"PASS testpass\r\nPASS nope\r\nNICK rlp2\r\nUSER rlp2 0 * :X\r\n")
+        self.expect(s, "464")
+        self.expect_none(s, "001")
+
+    def test_nick_length_limit(self):
+        """9-char nick accepted, 10 chars -> 432"""
+        s = self.connect()
+        s.sendall(b"PASS testpass\r\nNICK abcdefghi\r\nUSER n9 0 * :X\r\n")
+        self.assertEqual(self.expect(s, "001")[0], "abcdefghi")
+        s = self.connect()
+        s.sendall(b"PASS testpass\r\nNICK abcdefghij\r\n")
+        self.expect(s, "432")
+
+    def test_change_case_of_own_nick(self):
+        """NICK with only the case changed is allowed (no 433)"""
+        s = self.register("casey")
+        s.sendall(b"NICK CASEY\r\n")
+        raw = self.read_line(s, TIMEOUT)
+        self.assertIsNotNone(raw, "no reply to NICK")
+        self.assertEqual(self.parse(raw), ("NICK", ["CASEY"]))
+
+    def test_commands_are_case_insensitive(self):
+        """lowercase pass / nick / user / ping work"""
+        s = self.connect()
+        s.sendall(b"pass testpass\r\nnick lower\r\nuser lower 0 * :X\r\n")
+        self.expect(s, "004")
+        s.sendall(b"ping :tok\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv PONG ircserv :tok\r\n")
+
+    def test_prefix_from_client_ignored(self):
+        """':someone PING :x' is handled as PING :x"""
+        s = self.register("pfx")
+        s.sendall(b":someone PING :x\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv PONG ircserv :x\r\n")
+
+    def test_numeric_command_is_unknown(self):
+        """a numeric like '001' sent by a client -> 421"""
+        s = self.register("numc")
+        s.sendall(b"001 hello\r\n")
+        self.assertEqual(self.expect(s, "421")[1], "001")
+
+    def test_too_many_params_dropped(self):
+        """16 parameters: line dropped, connection kept and usable"""
+        s = self.register("tmp")
+        s.sendall(b"PRIVMSG " + b" ".join([b"x"] * 15) + b" :y\r\nPING :after\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv PONG ircserv :after\r\n")
+
+    def test_nul_byte_line_dropped(self):
+        """a line with a NUL byte is dropped, the next one works"""
+        s = self.register("nul")
+        s.sendall(b"PING :a\x00b\r\nPING :ok\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv PONG ircserv :ok\r\n")
+
+
+class TestNickChange(ChannelTestCase):
+    """NICK after registration, seen from the channels (RFC 2812 3.1.2)"""
+    title = "Nick change (edge cases)"
+
+    def test_members_see_nick_change(self):
+        """channel members get ':old!user@host NICK new'"""
+        a, b = self.channel("#nc1", "nca1", "ncb1")
+        self.send(a, "NICK nca1new")
+        self.expect_msg(a, "NICK")
+        source, params = self.expect_msg(b, "NICK")
+        self.assertTrue(source.startswith("nca1!nca1@"), "bad source %r" % source)
+        self.assertEqual(params, ["nca1new"])
+
+    def test_nick_change_sent_once(self):
+        """a member sharing two channels gets the NICK once"""
+        a, b = self.channel("#nc2", "nca2", "ncb2")
+        self.join(a, "#nc2b")
+        self.join(b, "#nc2b")
+        self.drain(a, b)
+        self.send(a, "NICK nca2new")
+        self.expect_msg(b, "NICK")
+        self.assert_no_reply(b)
+
+    def test_unrelated_client_not_told(self):
+        """a client sharing no channel is not told"""
+        a, = self.channel("#nc3", "nca3")
+        c = self.register("ncc3")
+        self.send(a, "NICK nca3new")
+        self.expect_msg(a, "NICK")
+        self.assert_no_reply(c)
+
+    def test_new_nick_used_afterwards(self):
+        """messages carry the new nick; the old one is free"""
+        a, b = self.channel("#nc4", "nca4", "ncb4")
+        self.send(a, "NICK nca4new")
+        self.expect_msg(a, "NICK")
+        self.drain(b)
+        self.send(a, "PRIVMSG #nc4 :hello")
+        source, _ = self.expect_msg(b, "PRIVMSG")
+        self.assertTrue(source.startswith("nca4new!"), "bad source %r" % source)
+        self.send(b, "PRIVMSG nca4 :anyone?")
+        self.assertEqual(self.expect(b, "401")[1], "nca4")
+        self.send(b, "PRIVMSG nca4new :found you")
+        self.assertEqual(self.expect_msg(a, "PRIVMSG")[1], ["nca4new", "found you"])
+        self.register("nca4")       # the old nick can be taken again
+
+    def test_names_show_new_nick(self):
+        """NAMES after a nick change: new nick, operator flag kept"""
+        a, = self.channel("#nc5", "nca5")
+        self.send(a, "NICK nca5new")
+        self.expect_msg(a, "NICK")
+        b = self.register("ncb5")
+        self.assertIn("@nca5new", self.join(b, "#nc5"))
+
+    def test_nick_taken_by_other(self):
+        """NICK to a nick in use -> 433, nick unchanged"""
+        a, b = self.channel("#nc6", "nca6", "ncb6")
+        self.send(a, "NICK ncb6")
+        self.assertEqual(self.expect(a, "433")[1], "ncb6")
+        self.send(b, "PRIVMSG nca6 :still you")
+        self.expect_msg(a, "PRIVMSG")
+
+
+class TestChannelEdges(ChannelTestCase):
+    """channel corners: key lists, modes, operators, kicks, parts"""
+    title = "Channels (edge cases)"
+
+    def test_join_with_key_list(self):
+        """JOIN #a,#b one,wrong: joins #a, 475 for #b"""
+        a, = self.channel("#ce1a", "cea1")
+        self.join(a, "#ce1b")
+        self.send(a, "MODE #ce1a +k one", "MODE #ce1b +k two")
+        self.drain(a)
+        b = self.register("ceb1")
+        self.send(b, "JOIN #ce1a,#ce1b one,wrong")
+        self.assertEqual(self.expect_msg(b, "JOIN")[1], ["#ce1a"])
+        self.assertEqual(self.expect(b, "475")[1], "#ce1b")
+
+    def test_key_already_set(self):
+        """+k when a key is set -> 467; after -k a new key works"""
+        a, = self.channel("#ce2", "cea2")
+        self.send(a, "MODE #ce2 +k one")
+        self.expect_msg(a, "MODE")
+        self.send(a, "MODE #ce2 +k two")
+        self.expect(a, "467")
+        self.send(a, "MODE #ce2 -k one")
+        self.expect_msg(a, "MODE")
+        self.send(a, "MODE #ce2 +k two")
+        self.assertEqual(self.expect_msg(a, "MODE")[1], ["#ce2", "+k", "two"])
+
+    def test_bad_key(self):
+        """+k with a comma in the key -> 461"""
+        a, = self.channel("#ce2b", "cea2b")
+        self.send(a, "MODE #ce2b +k a,b")
+        self.expect(a, "461")
+        self.expect_none(a, "MODE")
+
+    def test_modeless_channel(self):
+        """'+chan' has no operator and no modes: MODE -> 477"""
+        a = self.register("cea3")
+        self.assertEqual(self.join(a, "+ce3"), ["cea3"])
+        self.send(a, "MODE +ce3 +i")
+        self.expect(a, "477")
+
+    def test_ampersand_channel(self):
+        """'&chan' works like '#chan'"""
+        a, b = self.channel("&ce4", "cea4", "ceb4")
+        self.send(b, "PRIVMSG &ce4 :local")
+        self.assertEqual(self.expect_msg(a, "PRIVMSG")[1], ["&ce4", "local"])
+
+    def test_mode_string_combined(self):
+        """'+i-i+t' in one MODE: relayed, query shows the end state"""
+        a, b = self.channel("#ce5", "cea5", "ceb5")
+        self.send(a, "MODE #ce5 +i-i+t")
+        self.assertEqual(self.expect_msg(b, "MODE")[1], ["#ce5", "+i-i+t"])
+        self.drain(a)
+        self.send(a, "MODE #ce5")
+        self.assertEqual(self.expect(a, "324")[2], "+t")
+
+    def test_operator_drops_own_status(self):
+        """op gives +o away then -o self: gets 482, new op works"""
+        a, b = self.channel("#ce6", "cea6", "ceb6")
+        self.send(a, "MODE #ce6 +o ceb6", "MODE #ce6 -o cea6")
+        self.expect_msg(a, "MODE")
+        self.expect_msg(a, "MODE")
+        self.send(a, "MODE #ce6 +i")
+        self.expect(a, "482")
+        self.drain(b)
+        self.send(b, "MODE #ce6 +i")
+        self.assertEqual(self.expect_msg(b, "MODE")[1], ["#ce6", "+i"])
+
+    def test_kick_default_reason(self):
+        """KICK without reason: reason is the kicker's nick; kicked can't talk"""
+        a, b = self.channel("#ce7", "cea7", "ceb7")
+        self.send(a, "KICK #ce7 ceb7")
+        self.assertEqual(self.expect_msg(b, "KICK")[1], ["#ce7", "ceb7", "cea7"])
+        self.send(b, "PRIVMSG #ce7 :hey")
+        self.expect(b, "404")
+
+    def test_operator_kicks_self(self):
+        """op kicks themself: others told, op is out"""
+        a, b = self.channel("#ce8", "cea8", "ceb8")
+        self.send(a, "KICK #ce8 cea8 :bye")
+        self.assertEqual(self.expect_msg(b, "KICK")[1], ["#ce8", "cea8", "bye"])
+        self.send(a, "PRIVMSG #ce8 :x")
+        self.expect(a, "404")
+
+    def test_part_list_with_unknown(self):
+        """PART #a,#nope,#b -> PART, 403, PART in that order"""
+        a, = self.channel("#ce9a", "cea9")
+        self.join(a, "#ce9b")
+        self.drain(a)
+        self.send(a, "PART #ce9a,#ce9nope,#ce9b")
+        got = []
+        for _ in range(3):
+            raw = self.read_line(a, TIMEOUT)
+            self.assertIsNotNone(raw, "got only %r" % got)
+            code, params = self.parse(raw)
+            got.append((code, params[0] if code == "PART" else params[1]))
+        self.assertEqual(got, [("PART", "#ce9a"), ("403", "#ce9nope"), ("PART", "#ce9b")])
+
+    def test_part_reason_relayed(self):
+        """PART reason reaches the other members"""
+        a, b = self.channel("#ce10", "cea10", "ceb10")
+        self.send(b, "PART #ce10 :see you")
+        self.assertEqual(self.expect_msg(a, "PART")[1], ["#ce10", "see you"])
+
+    def test_channel_reset_after_last_quit(self):
+        """last member QUITs: channel gone, modes gone, next joiner is op"""
+        a, = self.channel("#ce11", "cea11")
+        self.send(a, "MODE #ce11 +i", "MODE #ce11 +k key", "QUIT :done")
+        self.assert_closed_by_server(a)
+        b = self.register("ceb11")
+        self.assertEqual(self.join(b, "#ce11"), ["@ceb11"])
+
+    def test_duplicate_channel_in_join(self):
+        """JOIN #a,#a joins once"""
+        a = self.register("cea12")
+        self.send(a, "JOIN #ce12,#ce12")
+        self.expect_msg(a, "JOIN")
+        self.expect(a, "366")
+        self.expect_none(a, "JOIN", "353")
+
+
+class TestMessageEdges(ChannelTestCase):
+    """PRIVMSG / NOTICE corners: self, lists, limits, odd bytes"""
+    title = "Messages (edge cases)"
+
+    def test_privmsg_to_self(self):
+        """PRIVMSG to your own nick comes back"""
+        a = self.register("mea1")
+        self.send(a, "PRIVMSG mea1 :me")
+        self.assertEqual(self.expect_msg(a, "PRIVMSG")[1], ["mea1", "me"])
+
+    def test_empty_target_list(self):
+        """PRIVMSG ',,' -> 411"""
+        a = self.register("mea2")
+        self.send(a, "PRIVMSG ,, :x")
+        self.expect(a, "411")
+
+    def test_channel_and_nick_targets(self):
+        """PRIVMSG #chan,nick: both get it"""
+        a, b = self.channel("#me3", "mea3", "meb3")
+        c = self.register("mec3")
+        self.send(a, "PRIVMSG #me3,mec3 :both")
+        self.assertEqual(self.expect_msg(b, "PRIVMSG")[1], ["#me3", "both"])
+        self.assertEqual(self.expect_msg(c, "PRIVMSG")[1], ["mec3", "both"])
+
+    def test_notice_to_channel(self):
+        """NOTICE #chan: others get it, the sender gets nothing"""
+        a, b = self.channel("#me4", "mea4", "meb4")
+        self.send(a, "NOTICE #me4 :note")
+        self.assertEqual(self.expect_msg(b, "NOTICE")[1], ["#me4", "note"])
+        self.assert_no_reply(a)
+
+    def test_text_kept_as_sent(self):
+        """tabs, colons and UTF-8 in the text arrive unchanged"""
+        a, b = self.channel("#me5", "mea5", "meb5")
+        text = "a\tb :c: olá ✓"
+        self.send(a, "PRIVMSG #me5 :" + text)
+        self.assertEqual(self.expect_msg(b, "PRIVMSG")[1], ["#me5", text])
+
+    def test_unregistered_target_unknown(self):
+        """a client that only sent NICK can't be messaged -> 401"""
+        a = self.register("mea6")
+        half = self.connect()
+        half.sendall(b"PASS testpass\r\nNICK meb6\r\n")
+        self.assert_still_open(half)
+        self.send(a, "PRIVMSG meb6 :hello?")
+        self.assertEqual(self.expect(a, "401")[1], "meb6")
+
+    def test_longest_message_cut_to_512(self):
+        """longest possible message is cut to fit 512 bytes with the prefix"""
+        a, b = self.channel("#me7", "mea7", "meb7")
+        c = self.register("mec7")
+        for target, reader in (("#me7", b), ("mec7", c)):
+            with self.subTest(target=target):
+                head = "PRIVMSG %s :" % target
+                text = "x" * (MAX_LINE - 2 - len(head))
+                self.send(a, head + text)
+                raw = self.read_line(reader, TIMEOUT)
+                self.assertIsNotNone(raw, "message not delivered")
+                self.assertEqual(len(raw), MAX_LINE)
+                code, params = self.parse(raw)
+                self.assertEqual(code, "PRIVMSG")
+                self.assertTrue(text.startswith(params[1]) and params[1], "text changed")
+
+
+class TestStress(ChannelTestCase):
+    """30 clients in 5 channels; channels created and deleted in bulk"""
+    title = "Stress"
+
+    CLIENTS = 30
+    CHANNELS = 5
+
+    def test_crowd_leaves_every_way(self):
+        """30 clients chat, then QUIT / reset / close all at once"""
+        names = ["#st%d" % i for i in range(self.CHANNELS)]
+        clients = [self.register("st%02d" % i) for i in range(self.CLIENTS)]
+        for c in clients:
+            self.send(c, "JOIN " + ",".join(names))
+            while True:         # read up to the 366 of the last channel
+                code, params = self.parse(self.read_line(c, TIMEOUT) or self.fail("JOIN"))
+                if code == "366" and params[1] == names[-1]:
+                    break
+        for i, c in enumerate(clients):
+            self.send(c, "PRIVMSG %s :hello from %d" % (names[i % self.CHANNELS], i))
+        self.drain(*clients)
+
+        third = self.CLIENTS // 3
+        for c in clients[:third]:
+            self.send(c, "QUIT :bye")
+        for c in clients[third:2 * third]:      # RST: close with unread data
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            c.close()
+        for c in clients[2 * third:]:
+            c.close()
+        time.sleep(QUIET)
+
+        w = self.register("watcher")
+        for name in names:          # every channel was freed
+            self.assertEqual(self.join(w, name), ["@watcher"])
+        self.assert_server_alive()
+
+    def test_channel_churn(self):
+        """300 channels created and deleted by JOIN / PART"""
+        a = self.register("churn")
+        self.send(a, *["JOIN #ch%d\r\nPART #ch%d" % (i, i) for i in range(300)])
+        self.send(a, "PING :end")
+        parts = 0
+        while True:
+            raw = self.read_line(a, TIMEOUT)
+            self.assertIsNotNone(raw, "stopped after %d PARTs" % parts)
+            code, _ = self.parse(raw)
+            if code == "PART":
+                parts += 1
+            elif code == "PONG":
+                break
+        self.assertEqual(parts, 300)
+
+    def test_one_client_many_channels(self):
+        """one client in 100 channels QUITs: every member is told once"""
+        a = self.register("many")
+        b = self.register("manyb")
+        for i in range(100):
+            self.join(a, "#mc%d" % i)
+            self.join(b, "#mc%d" % i)
+        self.drain(a, b)
+        self.send(a, "QUIT :gone")
+        self.assertEqual(self.expect_msg(b, "QUIT")[1], ["gone"])
+        self.assert_no_reply(b)
+
+
 class TestShutdown(unittest.TestCase):
-    """SIGINT exits 0 and frees everything"""
+    """SIGINT / SIGTERM exit 0 and free everything"""
     title = "Shutdown"
+
+    def raw_register(self, port, nick, rcvbuf=None):
+        """A registered client socket, without the ReplyTestCase helpers."""
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if rcvbuf:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        s.settimeout(TIMEOUT)
+        s.connect(("127.0.0.1", port))
+        s.sendall(("PASS %s\r\nNICK %s\r\nUSER %s 0 * :X\r\nJOIN #down\r\n"
+                   % (PASSWORD, nick, nick)).encode())
+        got = b""
+        while b" 366 " not in got:
+            chunk = s.recv(4096)
+            if not chunk:
+                self.fail("%s: server closed the connection" % nick)
+            got += chunk
+        return s
 
     def test_sigint_with_connected_clients(self):
         """Ctrl+C with 5 clients still connected"""
@@ -2102,6 +2444,43 @@ class TestShutdown(unittest.TestCase):
             for c in clients:
                 c.close()
 
+    def test_sigterm(self):
+        """SIGTERM (kill) with registered clients in a channel"""
+        server = Server("TestShutdown-sigterm")
+        server.start()
+        clients = []
+        try:
+            for i in range(3):
+                clients.append(self.raw_register(server.port, "term%d" % i))
+            problems = server.stop(signal.SIGTERM)
+            if problems:
+                self.fail("\n".join(problems))
+        finally:
+            for c in clients:
+                c.close()
+
+    def test_sigint_with_output_queued(self):
+        """Ctrl+C while a client that never reads has output queued"""
+        server = Server("TestShutdown-queued")
+        server.start()
+        clients = []
+        try:
+            slow = self.raw_register(server.port, "slow", rcvbuf=4096)
+            talker = self.raw_register(server.port, "talker")
+            clients += [slow, talker]
+            # ~2 MB for `slow`: much more than its socket buffers hold, so
+            # the rest stays in the server's queue when the signal comes.
+            talker.settimeout(TIMEOUT * 5)
+            talker.sendall(b"".join(b"PRIVMSG #down :%05d %s\r\n" % (i, b"x" * 440)
+                                    for i in range(4000)))
+            time.sleep(QUIET)
+            problems = server.stop()
+            if problems:
+                self.fail("\n".join(problems))
+        finally:
+            for c in clients:
+                c.close()
+
 
 # Display order.
 TEST_CLASSES = [TestArguments, TestConnections, TestInputBuffering, TestLineLimit,
@@ -2109,7 +2488,8 @@ TEST_CLASSES = [TestArguments, TestConnections, TestInputBuffering, TestLineLimi
                 TestJoinPart, TestChannelMode, TestInvite, TestTopic, TestKick, TestPrivmsg,
                 TestQuitOnDisconnect, TestExplicitQuit, TestFragmentedInput,
                 TestChannelModeReview, TestInviteReview, TestPrivmsgReview,
-                TestMultipleClients, TestShutdown]
+                TestRegistrationEdges, TestNickChange, TestChannelEdges, TestMessageEdges,
+                TestMultipleClients, TestStress, TestShutdown]
 
 
 # ===========================================================================
@@ -2164,7 +2544,9 @@ def print_summary(passes):
     for label, result, seconds, count in passes:
         failed = len(result.failed_tests)
         skipped = len(result.skipped)
-        bad = failed or result.failed_checks
+        # Nothing should ever be skipped any more: a skip means a test did
+        # not run, so it fails the run too.
+        bad = failed or skipped or result.failed_checks
         all_ok = all_ok and not bad
         # Pad before coloring: escape codes would break ljust().
         status = "%d/%d passed" % (count - failed - skipped, count)
