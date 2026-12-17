@@ -2051,6 +2051,23 @@ class TestRegistrationEdges(ReplyTestCase):
         s.sendall(b"PASS testpass\r\nNICK abcdefghij\r\n")
         self.expect(s, "432")
 
+    def test_irc_case_mapping_nick_collisions(self):
+        """IRC-equivalent special characters cannot register as separate nicks"""
+        pairs = (
+            ("nca[", "NCA{"),
+            ("ncb]", "NCB}"),
+            ("ncc\\", "NCC|"),
+        )
+
+        for existing, equivalent in pairs:
+            with self.subTest(existing=existing):
+                self.register(existing)
+                contender = self.connect()
+                contender.sendall(
+                    ("PASS %s\r\nNICK %s\r\n" % (PASSWORD, equivalent)).encode()
+                )
+                self.assertEqual(self.expect(contender, "433")[1], equivalent)
+
     def test_change_case_of_own_nick(self):
         """NICK with only the case changed is allowed (no 433)"""
         s = self.register("casey")
@@ -2153,6 +2170,33 @@ class TestNickChange(ChannelTestCase):
         self.assertEqual(self.expect(a, "433")[1], "ncb6")
         self.send(b, "PRIVMSG nca6 :still you")
         self.expect_msg(a, "PRIVMSG")
+
+    def test_irc_equivalent_nick_routes_privmsg(self):
+        """a PRIVMSG target with an equivalent nick reaches the registered client"""
+        recipient = self.register("nca[")
+        sender = self.register("ncb")
+
+        self.send(sender, "PRIVMSG NCA{ :mapped target")
+        source, params = self.expect_msg(recipient, "PRIVMSG")
+
+        self.assertTrue(source.startswith("ncb!user@"), "bad source %r" % source)
+        self.assertEqual(params, ["nca[", "mapped target"])
+        self.assert_no_reply(sender)
+
+    def test_irc_equivalent_nick_change_by_same_client(self):
+        """the current client may change to an equivalent spelling of its nick"""
+        a, b = self.channel("#nc7", "nca7[", "ncb7")
+        self.send(a, "NICK NCA7{")
+
+        source_a, params_a = self.expect_msg(a, "NICK")
+        source_b, params_b = self.expect_msg(b, "NICK")
+
+        self.assertTrue(source_a.startswith("nca7[!nca7[@"), "bad source %r" % source_a)
+        self.assertTrue(source_b.startswith("nca7[!nca7[@"), "bad source %r" % source_b)
+        self.assertEqual(params_a, ["NCA7{"])
+        self.assertEqual(params_b, ["NCA7{"])
+        self.assert_no_reply(a)
+        self.assert_no_reply(b)
 
 
 class TestChannelEdges(ChannelTestCase):

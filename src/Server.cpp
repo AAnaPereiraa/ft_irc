@@ -560,28 +560,7 @@ int Server::getListenFd() const
 	return _listenFd;
 }
 
-static bool sameAsciiCase(const std::string &first, const std::string &second)
-{
-    if (first.size() != second.size())
-        return (false);
-
-    for (std::string::size_type i = 0; i < first.size(); ++i)
-    {
-        unsigned char a = first[i];
-        unsigned char b = second[i];
-
-        if (a >= 'A' && a <= 'Z')
-            a += 'a' - 'A';
-        if (b >= 'A' && b <= 'Z')
-            b += 'a' - 'A';
-
-        if (a != b)
-            return (false);
-    }
-    return (true);
-}
-
-static unsigned char foldChannelCharacter(unsigned char c)
+static unsigned char foldIrcCaseCharacter(unsigned char c)
 {
     if (c >= 'A' && c <= 'Z')
         return (c + ('a' - 'A'));
@@ -598,15 +577,15 @@ static unsigned char foldChannelCharacter(unsigned char c)
     return (c);
 }
 
-static bool sameChannelName(const std::string &first, const std::string &second)
+static bool sameIrcCase(const std::string &first, const std::string &second)
 {
     if (first.size() != second.size())
         return (false);
 
     for (std::string::size_type i = 0; i < first.size(); ++i)
     {
-        if (foldChannelCharacter(static_cast<unsigned char>(first[i]))
-            != foldChannelCharacter(static_cast<unsigned char>(second[i])))
+        if (foldIrcCaseCharacter(static_cast<unsigned char>(first[i]))
+            != foldIrcCaseCharacter(static_cast<unsigned char>(second[i])))
             return (false);
     }
     return (true);
@@ -619,7 +598,7 @@ Client *Server::findClientByNick(const std::string &nick) const
     {
         Client *client = it->second;
 
-        if (client->hasNickname() && sameAsciiCase(client->getNickname(), nick))
+        if (client->hasNickname() && sameIrcCase(client->getNickname(), nick))
             return (client);
     }
     return (NULL);
@@ -630,7 +609,7 @@ Channel *Server::findChannelByName(const std::string &name) const
     for (std::map<std::string, Channel *>::const_iterator it = _channels.begin();
          it != _channels.end(); ++it)
     {
-        if (sameChannelName(it->first, name))
+        if (sameIrcCase(it->first, name))
             return (it->second);
     }
     return (NULL);
@@ -667,7 +646,7 @@ bool Server::removeEmptyChannel(const std::string &name)
     for (std::map<std::string, Channel *>::iterator it = _channels.begin();
          it != _channels.end(); ++it)
     {
-        if (sameChannelName(it->first, name))
+        if (sameIrcCase(it->first, name))
         {
             if (!it->second->isEmpty())
                 return (false);
@@ -705,7 +684,7 @@ Channel *Server::findSafeChannelByShortName(const std::string &shortName, bool &
             }
         }
 
-        if (!validId || !sameChannelName(name.substr(6), shortName))
+        if (!validId || !sameIrcCase(name.substr(6), shortName))
             continue;
 
         if (match != NULL)
