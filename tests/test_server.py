@@ -792,6 +792,31 @@ class TestRegistration(ReplyTestCase):
         s.sendall(b"PASS testpass\r\nUSER bobu 0 * :Bob\r\nNICK bob\r\n")
         self.assertEqual(self.codes_until(s, "004"), ["001", "002", "003", "004"])
 
+    def test_registration_order_pass_before_last_nick_user(self):
+        """PASS may appear between NICK and USER in either order"""
+        sequences = (
+            b"NICK rpr1\r\nPASS testpass\r\nUSER rpr1 0 * :Rpr1\r\n",
+            b"USER rpr2 0 * :Rpr2\r\nPASS testpass\r\nNICK rpr2\r\n",
+        )
+
+        for sequence in sequences:
+            with self.subTest(sequence=sequence):
+                s = self.connect()
+                s.sendall(sequence)
+                self.assertEqual(
+                    self.codes_until(s, "004"), ["001", "002", "003", "004"]
+                )
+
+    def test_pass_required_before_final_nick_user_field(self):
+        """the second of NICK/USER is rejected until PASS has succeeded"""
+        s = self.connect()
+        s.sendall(b"NICK rpr3\r\nUSER rpr3 0 * :Rpr3\r\n")
+        self.assertEqual(self.expect(s, "464")[-1], "Password required")
+        self.expect_none(s, "001")
+
+        s.sendall(b"PASS testpass\r\nUSER rpr3 0 * :Rpr3\r\n")
+        self.assertEqual(self.codes_until(s, "004"), ["001", "002", "003", "004"])
+
     def test_welcome_identity(self):
         """001 addressed to nick, names nick!user@host"""
         s = self.connect()
@@ -830,9 +855,10 @@ class TestRegistration(ReplyTestCase):
         self.expect_none(s, "001")
 
     def test_no_password(self):
-        """NICK + USER without PASS: never welcomed"""
+        """NICK + USER without PASS: final registration field gets 464"""
         s = self.connect()
         s.sendall(b"NICK frank\r\nUSER frank 0 * :Frank\r\n")
+        self.assertEqual(self.expect(s, "464")[-1], "Password required")
         self.expect_none(s, "001")
 
     def test_pass_after_registration(self):
@@ -2130,13 +2156,13 @@ class TestRegistrationEdges(ReplyTestCase):
         s.sendall(b"PASS testpass\r\nNICK reu9\r\nUSER abcdefghij 0 * :X\r\n")
         self.assertIn("!abcdefghij@", self.expect(s, "001")[-1])
 
-    def test_nick_and_user_need_password(self):
-        """NICK or USER before PASS -> 464 Password required"""
+    def test_first_registration_field_may_precede_password(self):
+        """NICK or USER may be sent first, before PASS and the other field"""
         for line in (b"NICK rep1", b"USER rep1 0 * :X"):
             with self.subTest(line=line):
                 s = self.connect()
                 s.sendall(line + b"\r\n")
-                self.assertEqual(self.expect(s, "464")[-1], "Password required")
+                self.assertIsNone(self.read_line(s, QUIET), "unexpected reply before PASS")
 
     def test_last_pass_wins(self):
         """wrong then right PASS registers; right then wrong does not"""
