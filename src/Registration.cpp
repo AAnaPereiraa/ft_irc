@@ -3,6 +3,8 @@
 #include "Command.hpp"
 #include "Server.hpp"
 #include "Reply.hpp"
+#include "Channel.hpp"
+#include <set>
 #include <vector>
 
 // RFC 2812, section 2.3.1: validates the USER <user> field.
@@ -18,6 +20,24 @@ static bool isValidUsername(const std::string &username)
             return (false);
     }
     return (true);
+}
+
+static void notifyNickChange(Server &server, Client &client, const std::string &line)
+{
+    std::set<Client *> recipients;
+    recipients.insert(&client);
+
+    const std::vector<Channel *> channels = server.getChannelsForClient(client);
+    for (std::vector<Channel *>::const_iterator channelIt = channels.begin(); channelIt != channels.end(); ++channelIt)
+    {
+        const std::set<Client *> &members = (*channelIt)->getMembers();
+        recipients.insert(members.begin(), members.end());
+    }
+
+    for (std::set<Client *>::const_iterator recipientIt = recipients.begin(); recipientIt != recipients.end(); ++recipientIt)
+    {
+        server.sendToClient(**recipientIt, line);
+    }
 }
 
 bool Registration::handlePass(Server &server, Client &client, const Command &command, const std::string &serverName)
@@ -158,13 +178,16 @@ bool Registration::handleNick(Server &server, Client &client, const Command &com
         return (false);
     }
 
-    // Previously changed the nick silently. Notify the registered client
-    // using its old identity before updating the nickname.
     if (client.isRegistered())
     {
-        std::string prefix = client.getNickname() + "!" + client.getUsername() + "@" + client.getHostname();
+        // Build the message first so its prefix keeps the old nickname.
+        const std::string prefix = client.getNickname() + "!"
+            + client.getUsername() + "@" + client.getHostname();
+        const std::string line = ":" + prefix + " NICK :" + nickname;
 
-        server.sendToClient(client, ":" + prefix + " NICK :" + nickname);
+        client.setNickname(nickname);
+        notifyNickChange(server, client, line);
+        return (true);
     }
 
     client.setNickname(nickname);
