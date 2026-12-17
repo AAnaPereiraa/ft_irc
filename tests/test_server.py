@@ -20,6 +20,7 @@ server does not answer yet (dispatcher not wired, #24) they are skipped
 with a visible reason, and run by themselves once it does.
 
 PING/PONG tests check responses, validation and line limits after dispatch.
+Explicit QUIT tests check reasons, disconnection, recipients and line limits.
 
 The channel and message tests (ChannelTestCase: JOIN, PART, MODE, INVITE,
 TOPIC, KICK, PRIVMSG, NOTICE, PRs #42-#48, and the QUIT sent to channel
@@ -1774,6 +1775,61 @@ class TestQuitOnDisconnect(ChannelTestCase):
         self.assert_no_reply(a)
 
 
+class TestExplicitQuit(ChannelTestCase):
+    """QUIT commands close the client and notify shared channel members"""
+    title = "Channels: explicit QUIT"
+    commands = ("JOIN",)
+
+    def test_default_and_empty_reason(self):
+        """QUIT without a reason or with an empty reason uses the default"""
+        for i, command in enumerate(("QUIT", "QUIT :")):
+            with self.subTest(command=command):
+                a, b = self.channel("#eq%d" % i, "eqa%d" % i, "eqb%d" % i)
+                self.send(b, command)
+                source, params = self.expect_msg(a, "QUIT")
+                self.assertTrue(source.startswith("eqb%d!eqb%d@" % (i, i)))
+                self.assertEqual(params, ["Client disconnected"])
+                self.assert_closed_by_server(b)
+                self.assert_no_reply(a)
+
+    def test_reason_dedup_and_buffered_command(self):
+        """reason with spaces is sent once; commands after QUIT are ignored"""
+        a, b = self.channel("#eqa", "eqalice", "eqbob")
+        self.join(a, "#eqb")
+        self.join(b, "#eqb")
+        self.drain(a, b)
+        self.send(b, "QUIT :bye everyone", "PRIVMSG #eqa :must not arrive")
+        source, params = self.expect_msg(a, "QUIT")
+        self.assertTrue(source.startswith("eqbob!eqbob@"))
+        self.assertEqual(params, ["bye everyone"])
+        self.assert_closed_by_server(b)
+        self.assert_no_reply(a)
+
+    def test_unregistered_quit(self):
+        """QUIT before registration closes the client without notifying others"""
+        a, = self.channel("#equ", "eqwatch")
+        b = self.connect()
+        self.send(b, "QUIT :before registration")
+        self.assert_closed_by_server(b)
+        self.assert_no_reply(a)
+
+    def test_long_reason_fits_irc_limit(self):
+        """a long QUIT reason is truncated to fit 512 bytes including CRLF"""
+        a, b = self.channel("#eql", "eqreader", "eqsender")
+        reason = "x" * 504
+        self.send(b, "QUIT :" + reason)
+        raw = self.read_line(a, TIMEOUT)
+        self.assertIsNotNone(raw)
+        self.assertEqual(len(raw), MAX_LINE)
+        code, params = self.parse(raw)
+        self.assertEqual(code, "QUIT")
+        self.assertEqual(len(params), 1)
+        self.assertEqual(params[0], reason[:len(params[0])])
+        self.assertLess(len(params[0]), len(reason))
+        self.assert_closed_by_server(b)
+        self.assert_no_reply(a)
+
+
 class TestFragmentedInput(ChannelTestCase):
     """commands split across packets or glued in one (#25)"""
     title = "Fragmented input"
@@ -2051,7 +2107,7 @@ class TestShutdown(unittest.TestCase):
 TEST_CLASSES = [TestArguments, TestConnections, TestInputBuffering, TestLineLimit,
                 TestRegistration, TestPingPong, TestParseErrors, TestRegistrationReview,
                 TestJoinPart, TestChannelMode, TestInvite, TestTopic, TestKick, TestPrivmsg,
-                TestQuitOnDisconnect, TestFragmentedInput,
+                TestQuitOnDisconnect, TestExplicitQuit, TestFragmentedInput,
                 TestChannelModeReview, TestInviteReview, TestPrivmsgReview,
                 TestMultipleClients, TestShutdown]
 

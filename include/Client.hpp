@@ -30,6 +30,9 @@ class Client
 		bool		_hasUserInfo;
 		bool		_registered;
 
+		std::string	_quitReason;
+        bool		_quitRequested;
+
 		// Not copyable: a copy would share the same socket fd.
 		Client(const Client &other);
 		Client &operator=(const Client &other);
@@ -42,19 +45,19 @@ class Client
 		int		getFd() const;
 
 		// Returns the stored peer IP without allowing the caller to modify it.
-		const std::string &getHostname() const;
+		const std::string	&getHostname() const;
 
 		// Appends raw bytes from recv() to the input buffer.
-		void	appendToBuffer(const char *data, size_t len);
+		void				appendToBuffer(const char *data, size_t len);
 
 		// If the buffer holds a complete line (ending in "\n" or "\r\n"),
 		// moves it into `line` without its terminator, removes it from the
 		// buffer and returns true. Otherwise leaves everything untouched
 		// and returns false.
-		bool	extractLine(std::string &line);
+		bool				extractLine(std::string &line);
 
 		// Bytes still waiting for their line terminator.
-		size_t	bufferSize() const;
+		size_t				bufferSize() const;
 
 		// Queues one IRC message. `msg` is given WITHOUT "\r\n": it is
 		// appended here so no reply can ever forget its terminator.
@@ -75,10 +78,12 @@ class Client
 		bool				hasUserInfo() const;
 		const std::string	&getUsername() const;
 		const std::string	&getRealName() const;
-		void				setUserInfo(const std::string &username,
-								const std::string &realName);
+		void				setUserInfo(const std::string &username, const std::string &realName);
 		bool				isRegistered() const;
 		bool				tryCompleteRegistration();
+		void				requestQuit(const std::string &reason);
+        bool				hasQuitRequest() const;
+        const std::string	&getQuitReason() const;
 };
 
 #endif

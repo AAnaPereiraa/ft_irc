@@ -43,8 +43,11 @@ class Server
 
 		void	acceptClients();
 		bool	readFromClient(size_t index);
-		void	notifyDisconnect(Client &departing);
-		void	disconnectClient(size_t index);
+        void	notifyDisconnect(Client &departing, const std::string &reason);
+		// The one-argument overload uses the default disconnect reason.
+        void	disconnectClient(size_t index);
+		// The two-argument overload accepts a custom reason, such as a QUIT message.
+        void	disconnectClient(size_t index, const std::string &reason);
 		void	handleLine(Client &client, const std::string &line);
 
 		void	setPollOut(int fd, bool enable);
