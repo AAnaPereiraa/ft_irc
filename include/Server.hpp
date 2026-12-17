@@ -48,6 +48,13 @@ class Server
         void	disconnectClient(size_t index);
 		// The two-argument overload accepts a custom reason, such as a QUIT message.
         void	disconnectClient(size_t index, const std::string &reason);
+		// Tells the client's channel members it quit, then removes it from
+		// every channel (and invite list). Doing it twice is harmless.
+		void	leaveAllChannels(Client &client, const std::string &reason);
+		// A client is leaving (QUIT or end of input): it leaves its channels
+		// now, but the socket stays open until its queued output is sent.
+		// Returns false if it was disconnected at once (its poll entry erased).
+		bool	closeAfterFlush(size_t index, const std::string &reason);
 		void	handleLine(Client &client, const std::string &line);
 
 		void	setPollOut(int fd, bool enable);

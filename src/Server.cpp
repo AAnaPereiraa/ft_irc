@@ -321,10 +321,17 @@ bool Server::readFromClient(size_t index)
 	char		buffer[512];
 
 	ssize_t bytes = recv(fd, buffer, sizeof(buffer), 0);
-	if (bytes <= 0)	// 0 = client closed the connection, -1 = error
+	if (bytes == -1)	// error (e.g. connection reset): nothing can be sent
 	{
 		disconnectClient(index);
 		return false;
+	}
+	if (bytes == 0)
+	{
+		// End of input: the client will send nothing more, but it may still
+		// be reading (`nc -N`, shutdown(SHUT_WR)). Send what is queued for
+		// it first. An unfinished line left in its buffer is dropped.
+		return closeAfterFlush(index, "Client disconnected");
 	}
 
 	// 1. Append: never process the raw recv() chunk directly, it may be
@@ -339,10 +346,17 @@ bool Server::readFromClient(size_t index)
 		handleLine(*client, line);
 
 		// QUIT is handled after dispatch, before processing another line.
+		// RFC 2812 3.1.7: the server acknowledges QUIT with ERROR. It is
+		// queued after the replies to earlier lines, and all of it is sent
+		// before the socket is closed.
 		if (client->hasQuitRequest())
 		{
-			disconnectClient(index, client->getQuitReason());
-			return false;
+			const std::string head = "ERROR :Closing Link: " + client->getHostname() + " (";
+			const std::string &reason = client->getQuitReason();
+
+			if (head.size() + 1 <= MAX_LINE_LEN - 2)
+				sendToClient(*client, head + reason.substr(0, MAX_LINE_LEN - 2 - head.size() - 1) + ")");
+			return closeAfterFlush(index, reason);
 		}
 	}
 
@@ -432,6 +446,11 @@ bool Server::flushClient(size_t index)
 	const std::string &out = client->getOutBuffer();
 	if (out.empty())	// safety net: nothing to send, stop asking
 	{
+		if (client->isClosing())
+		{
+			disconnectClient(index);
+			return false;
+		}
 		setPollOut(fd, false);
 		return true;
 	}
@@ -447,7 +466,15 @@ bool Server::flushClient(size_t index)
 
 	client->consumeOutput(static_cast<size_t>(sent));
 	if (!client->hasPendingOutput())
+	{
+		// A leaving client is closed as soon as its last byte is sent.
+		if (client->isClosing())
+		{
+			disconnectClient(index);
+			return false;
+		}
 		setPollOut(fd, false);	// all sent: back to POLLIN only
+	}
 	return true;
 }
 
@@ -513,25 +540,9 @@ void Server::disconnectClient(size_t index, const std::string &reason)
 	std::map<int, Client *>::iterator it = _clients.find(fd);
 	if (it != _clients.end())
 	{
-		notifyDisconnect(*it->second, reason);
-
-		// Remove memberships before deleting the client to avoid dangling pointers.
-		// Delete channels that become empty.
-        std::map<std::string, Channel *>::iterator channelIt = _channels.begin();
-
-        while (channelIt != _channels.end())
-        {
-			// Advance before erasing: erase invalidates the current iterator.
-            std::map<std::string, Channel *>::iterator current = channelIt++;
-            Channel *channel = current->second;
-			channel->removeInvitation(*it->second);
-
-            if (channel->removeMember(*it->second) && channel->isEmpty())
-            {
-                delete channel;
-                _channels.erase(current);
-            }
-        }
+		// Remove memberships before deleting the client to avoid dangling
+		// pointers. A client closed by closeAfterFlush() already left them.
+		leaveAllChannels(*it->second, reason);
 		delete it->second;
 		_clients.erase(it);
 	}
@@ -539,6 +550,49 @@ void Server::disconnectClient(size_t index, const std::string &reason)
 	_pollFds.erase(_pollFds.begin() + index);
 
 	std::cout << "Client disconnected: fd " << fd << std::endl;
+}
+
+void Server::leaveAllChannels(Client &client, const std::string &reason)
+{
+	notifyDisconnect(client, reason);
+
+	// Delete channels that become empty.
+	std::map<std::string, Channel *>::iterator channelIt = _channels.begin();
+
+	while (channelIt != _channels.end())
+	{
+		// Advance before erasing: erase invalidates the current iterator.
+		std::map<std::string, Channel *>::iterator current = channelIt++;
+		Channel *channel = current->second;
+		channel->removeInvitation(client);
+
+		if (channel->removeMember(client) && channel->isEmpty())
+		{
+			delete channel;
+			_channels.erase(current);
+		}
+	}
+}
+
+bool Server::closeAfterFlush(size_t index, const std::string &reason)
+{
+	Client *client = _clients[_pollFds[index].fd];
+
+	// Leave the channels now: members get the QUIT at once, and nothing
+	// new is queued for this client while its output drains.
+	leaveAllChannels(*client, reason);
+	if (!client->hasPendingOutput())
+	{
+		disconnectClient(index, reason);
+		return false;
+	}
+
+	// Stop reading (POLLIN off): only wait until the socket can take the
+	// rest of the output. flushClient() disconnects it once all is sent;
+	// a send() error or a reset socket disconnects it earlier.
+	client->startClosing();
+	_pollFds[index].events = POLLOUT;
+	return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -619,7 +673,10 @@ Client *Server::findClientByNick(const std::string &nick) const
     {
         Client *client = it->second;
 
-        if (client->hasNickname() && sameAsciiCase(client->getNickname(), nick))
+        // A leaving client no longer owns its nick: it can't be messaged
+        // or invited, and the nick can be taken again right away.
+        if (!client->isClosing() && client->hasNickname()
+            && sameAsciiCase(client->getNickname(), nick))
             return (client);
     }
     return (NULL);
