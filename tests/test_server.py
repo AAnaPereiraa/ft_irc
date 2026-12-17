@@ -1848,11 +1848,21 @@ class TestFlushBeforeClose(ChannelTestCase):
         s.sendall(("PASS %s\r\nNICK fbc8\r\nUSER fbc8 0 * :X\r\n" % PASSWORD).encode()
                   + b"".join(b"PING :%s\r\n" % (b"p" * 480) for _ in range(2500)))
         self.half_close(s)
-        time.sleep(QUIET)
-        # It is leaving: its nick is no longer known, and it gets nothing new.
+        # Once the server has read all its input it is leaving: its nick is
+        # no longer known (401). How long that reading takes depends on the
+        # machine (much longer under valgrind in CI), so ask until the 401
+        # comes instead of after a fixed wait. Until then the message is
+        # still delivered to it, which gives no reply to the sender.
         b = self.register("fbc8b")
-        self.send(b, "PRIVMSG fbc8 :are you there?")
-        self.assertEqual(self.expect(b, "401")[1], "fbc8")
+        deadline = time.time() + TIMEOUT * 4
+        while True:
+            self.send(b, "PRIVMSG fbc8 :are you there?")
+            raw = self.read_line(b, QUIET)
+            if raw is not None:
+                self.assertEqual(self.parse(raw), ("401", ["fbc8b", "fbc8", "No such nick/channel"]))
+                break
+            if time.time() > deadline:
+                self.fail("fbc8 still reachable: the server never finished reading it")
         self.assert_server_alive()
         # tearDown closes it: the server must then drop it (checked by
         # valgrind at the end of the class: no leak, no socket left open).
