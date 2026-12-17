@@ -95,7 +95,7 @@ bool Client::isClosing() const
 }
 
 Client::Client(int fd, const std::string &hostname)
-    : _fd(fd), _hostname(hostname), _inBuffer(), _outBuffer(),
+    : _fd(fd), _hostname(hostname), _inBuffer(), _discardingLine(false), _outBuffer(),
       _nickname(), _username(), _realName(), _passwordAccepted(false),
       _hasUserInfo(false), _registered(false), _quitReason(),
       _quitRequested(false), _closing(false)
@@ -117,9 +117,28 @@ const std::string &Client::getHostname() const
 
 void Client::appendToBuffer(const char *data, size_t len)
 {
+	// Still inside a line that was too long: skip up to its '\n'.
+	if (_discardingLine)
+	{
+		size_t i = 0;
+		while (i < len && data[i] != '\n')
+			++i;
+		if (i == len)
+			return;				// the whole chunk belongs to the long line
+		_discardingLine = false;
+		data += i + 1;			// keep what follows its '\n'
+		len -= i + 1;
+	}
+
 	// (data, len) and not just data: recv() does not null-terminate, and
 	// the bytes may contain '\0' -- the parser rejects those later.
 	_inBuffer.append(data, len);
+}
+
+void Client::discardLongLine()
+{
+	_inBuffer.clear();
+	_discardingLine = true;
 }
 
 bool Client::extractLine(std::string &line)
