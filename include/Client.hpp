@@ -33,6 +33,11 @@ class Client
 		std::string	_quitReason;
         bool		_quitRequested;
 
+		// Set when the client is leaving (QUIT or end of input). It has
+		// already left its channels; the Server only keeps it until what
+		// is queued in _outBuffer has been sent, then disconnects it.
+		bool		_closing;
+
 		// Not copyable: a copy would share the same socket fd.
 		Client(const Client &other);
 		Client &operator=(const Client &other);
@@ -84,6 +89,8 @@ class Client
 		void				requestQuit(const std::string &reason);
         bool				hasQuitRequest() const;
         const std::string	&getQuitReason() const;
+		void				startClosing();
+		bool				isClosing() const;
 };
 
 #endif
