@@ -1160,11 +1160,31 @@ class TestRegistrationReview(ReplyTestCase):
         s.sendall(b"PASS testpass\r\nUSER first 0 * :First\r\nUSER second 0 * :Second\r\n")
         self.expect(s, "462")
 
+    def test_cap_support(self):
+        """CAP LS/LIST/REQ/END works before registration"""
+        s = self.connect()
+
+        s.sendall(b"CAP LS 302\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv CAP * LS :\r\n")
+
+        s.sendall(b"CAP LIST\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv CAP * LIST :\r\n")
+
+        s.sendall(b"CAP REQ :sasl\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv CAP * NAK :sasl\r\n")
+
+        s.sendall(b"CAP END\r\n")
+        self.expect_none(s, "421")
+
+        s.sendall(b"PASS testpass\r\nNICK capnick\r\nUSER capnick 0 * :CAP User\r\n")
+        self.expect(s, "001")
+        self.assert_still_open(s)
+
     def test_unknown_command(self):
         """unknown command -> 421, registered or not"""
         # Agreed in #23 / #38: unknown commands get 421 even before
-        # registration (irssi/HexChat send CAP LS first and carry on).
-        for registered, line in ((False, b"FOO bar"), (False, b"CAP LS 302"),
+        # registration (some clients send CAP before registering).
+        for registered, line in ((False, b"FOO bar"),
                                  (True, b"FOO bar")):
             with self.subTest(registered=registered, line=line):
                 if registered:
