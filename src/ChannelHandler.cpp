@@ -561,6 +561,85 @@ bool ChannelHandler::handleJoin(Server &server, Client &client, const Command &c
     return (joined);
 }
 
+bool ChannelHandler::handleWho(Server &server, Client &client, const Command &command, const std::string &serverName)
+{
+    if (!client.isRegistered())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "451", "", "You have not registered"));
+        return false;
+    }
+
+    const std::vector<std::string> &params = command.getParams();
+
+    if (params.empty() || params[0].empty())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "WHO", "Not enough parameters"));
+        return false;
+    }
+
+    if (params.size() > 1)
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "400", "WHO", "Too many parameters"));
+        return false;
+    }
+
+    const std::string &target = params[0];
+    Channel *channel = server.findChannelByName(target);
+
+    if (channel == NULL)
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "403", target, "No such channel"));
+        return false;
+    }
+
+    const std::set<Client *> &members = channel->getMembers();
+
+    for (std::set<Client *>::const_iterator it = members.begin(); it != members.end(); ++it)
+    {
+        Client *member = *it;
+        std::string status = "H";
+
+        if (channel->isOperator(*member))
+            status += "@";
+
+        std::string line =
+            ":" + serverName + " 352 " + client.getNickname() + " " +
+            channel->getName() + " " +
+            member->getUsername() + " " +
+            member->getHostname() + " " +
+            serverName + " " +
+            member->getNickname() + " " +
+            status + " :0 " +
+            member->getRealName();
+
+        if (line.size() > MAX_LINE_LEN - 2)
+        {
+            std::string prefix =
+                ":" + serverName + " 352 " + client.getNickname() + " " +
+                channel->getName() + " " +
+                member->getUsername() + " " +
+                member->getHostname() + " " +
+                serverName + " " +
+                member->getNickname() + " " +
+                status + " :0 ";
+
+            std::string realName = member->getRealName();
+            std::size_t available = MAX_LINE_LEN - 2 - prefix.size();
+
+            if (available > 0)
+                line = prefix + realName.substr(0, available);
+            else
+                continue;
+        }
+
+        server.sendToClient(client, line);
+    }
+
+    server.sendToClient(client, Reply::numeric(serverName, client, "315", target, "End of /WHO list"));
+
+    return true;
+}
+
 // Handles channel MODE queries and changes for i, t, k, o and l.
 bool ChannelHandler::handleMode(Server &server, Client &client, const Command &command, const std::string &serverName)
 {

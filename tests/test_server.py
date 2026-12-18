@@ -1283,6 +1283,21 @@ class TestJoinPart(ChannelTestCase):
         self.assertTrue(source.startswith("jpb2!"), "JOIN source %r" % source)
         self.assertEqual(params, ["#jp2"])
 
+    def test_who_lists_channel_members(self):
+        """WHO #channel -> 352 for each member, then 315"""
+        a, b = self.channel("#who1", "whoa", "whob")
+        self.send(a, "WHO #who1")
+
+        members = set()
+        for _ in range(2):
+            params = self.expect(a, "352")
+            self.assertEqual(params[1], "#who1")
+            members.add(params[5])
+
+        self.assertEqual(members, set(["whoa", "whob"]))
+        end = self.expect(a, "315")
+        self.assertEqual(end[1], "#who1")
+
     def test_channel_name_case_insensitive(self):
         """#CaseA and #casea are the same channel"""
         self.channel("#CaseA", "jpa3")
