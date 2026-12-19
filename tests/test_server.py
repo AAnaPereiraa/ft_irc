@@ -810,6 +810,31 @@ class TestRegistration(ReplyTestCase):
         s.sendall(b"PASS testpass\r\nUSER bobu 0 * :Bob\r\nNICK bob\r\n")
         self.assertEqual(self.codes_until(s, "004"), ["001", "002", "003", "004"])
 
+    def test_registration_order_pass_before_last_nick_user(self):
+        """PASS may appear between NICK and USER in either order"""
+        sequences = (
+            b"NICK rpr1\r\nPASS testpass\r\nUSER rpr1 0 * :Rpr1\r\n",
+            b"USER rpr2 0 * :Rpr2\r\nPASS testpass\r\nNICK rpr2\r\n",
+        )
+
+        for sequence in sequences:
+            with self.subTest(sequence=sequence):
+                s = self.connect()
+                s.sendall(sequence)
+                self.assertEqual(
+                    self.codes_until(s, "004"), ["001", "002", "003", "004"]
+                )
+
+    def test_pass_required_before_final_nick_user_field(self):
+        """the second of NICK/USER is rejected until PASS has succeeded"""
+        s = self.connect()
+        s.sendall(b"NICK rpr3\r\nUSER rpr3 0 * :Rpr3\r\n")
+        self.assertEqual(self.expect(s, "464")[-1], "Password required")
+        self.expect_none(s, "001")
+
+        s.sendall(b"PASS testpass\r\nUSER rpr3 0 * :Rpr3\r\n")
+        self.assertEqual(self.codes_until(s, "004"), ["001", "002", "003", "004"])
+
     def test_welcome_identity(self):
         """001 addressed to nick, names nick!user@host"""
         s = self.connect()
@@ -848,9 +873,10 @@ class TestRegistration(ReplyTestCase):
         self.expect_none(s, "001")
 
     def test_no_password(self):
-        """NICK + USER without PASS: never welcomed"""
+        """NICK + USER without PASS: final registration field gets 464"""
         s = self.connect()
         s.sendall(b"NICK frank\r\nUSER frank 0 * :Frank\r\n")
+        self.assertEqual(self.expect(s, "464")[-1], "Password required")
         self.expect_none(s, "001")
 
     def test_pass_after_registration(self):
@@ -894,6 +920,70 @@ class TestRegistration(ReplyTestCase):
         b = self.connect()
         b.sendall(b"PASS testpass\r\nNICK ivan\r\n")
         self.expect(b, "433")
+
+    def test_nick_without_pass_does_not_block_registration(self):
+        """an unauthenticated nickname holder cannot block a valid client"""
+        squatter = self.connect()
+        squatter.sendall(b"NICK shared\r\n")
+
+        owner = self.connect()
+        owner.sendall(
+            b"PASS testpass\r\n"
+            b"NICK shared\r\n"
+            b"USER sharedu 0 * :Shared User\r\n"
+        )
+        self.assertEqual(
+            self.codes_until(owner, "004"), ["001", "002", "003", "004"]
+        )
+
+    def test_duplicate_nick_is_checked_at_registration(self):
+        """an unauthenticated nick holder gets 433 when later registering"""
+        squatter = self.connect()
+        squatter.sendall(b"NICK delayed\r\n")
+
+        owner = self.connect()
+        owner.sendall(
+            b"PASS testpass\r\n"
+            b"NICK delayed\r\n"
+            b"USER delayedu 0 * :Delayed User\r\n"
+        )
+        self.assertEqual(
+            self.codes_until(owner, "004"), ["001", "002", "003", "004"]
+        )
+
+        squatter.sendall(
+            b"PASS testpass\r\n"
+            b"USER squatteru 0 * :Squatter\r\n"
+        )
+        self.assertEqual(self.expect(squatter, "433")[1], "delayed")
+        self.expect_none(squatter, "001")
+
+        squatter.sendall(b"NICK delayed2\r\n")
+        self.assertEqual(
+            self.codes_until(squatter, "004"), ["001", "002", "003", "004"]
+        )
+
+    def test_privmsg_skips_unauthenticated_nick_holder(self):
+        """PRIVMSG reaches the authenticated owner, not the squatter"""
+        squatter = self.connect()
+        squatter.sendall(b"NICK routed\r\n")
+
+        owner = self.connect()
+        owner.sendall(
+            b"PASS testpass\r\n"
+            b"NICK routed\r\n"
+            b"USER routedu 0 * :Routed User\r\n"
+        )
+        self.codes_until(owner, "004")
+
+        sender = self.register("sender")
+        sender.sendall(b"PRIVMSG routed :hello\r\n")
+
+        self.assertEqual(self.expect(owner, "PRIVMSG"), ["routed", "hello"])
+        self.assertIsNone(
+            self.read_line(squatter, QUIET),
+            "message was delivered to the unauthenticated nickname holder",
+        )
 
     def test_retry_after_nick_in_use(self):
         """433, then another nick -> welcome"""
@@ -2217,13 +2307,13 @@ class TestRegistrationEdges(ReplyTestCase):
         s.sendall(b"PASS testpass\r\nNICK reu9\r\nUSER abcdefghij 0 * :X\r\n")
         self.assertIn("!abcdefghij@", self.expect(s, "001")[-1])
 
-    def test_nick_and_user_need_password(self):
-        """NICK or USER before PASS -> 464 Password required"""
+    def test_first_registration_field_may_precede_password(self):
+        """NICK or USER may be sent first, before PASS and the other field"""
         for line in (b"NICK rep1", b"USER rep1 0 * :X"):
             with self.subTest(line=line):
                 s = self.connect()
                 s.sendall(line + b"\r\n")
-                self.assertEqual(self.expect(s, "464")[-1], "Password required")
+                self.assertIsNone(self.read_line(s, QUIET), "unexpected reply before PASS")
 
     def test_last_pass_wins(self):
         """wrong then right PASS registers; right then wrong does not"""

@@ -80,8 +80,7 @@ class Server
 
 		// Used for nickname collision checks and message recipient lookup.
 		// Returns NULL if not found; the caller must exclude itself when needed.
-		Client				*findClientByNick(const std::string &nick) const;
-
+		Client				*findClientByNick(const std::string &nick, const Client *exclude = 0) const;
 		// Finds a channel by name using ASCII case-insensitive comparison.
 		Channel				*findChannelByName(const std::string &name) const;
 		// Creates a channel; returns NULL if the name is already in use.
