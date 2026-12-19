@@ -903,6 +903,70 @@ class TestRegistration(ReplyTestCase):
         b.sendall(b"PASS testpass\r\nNICK ivan\r\n")
         self.expect(b, "433")
 
+    def test_nick_without_pass_does_not_block_registration(self):
+        """an unauthenticated nickname holder cannot block a valid client"""
+        squatter = self.connect()
+        squatter.sendall(b"NICK shared\r\n")
+
+        owner = self.connect()
+        owner.sendall(
+            b"PASS testpass\r\n"
+            b"NICK shared\r\n"
+            b"USER sharedu 0 * :Shared User\r\n"
+        )
+        self.assertEqual(
+            self.codes_until(owner, "004"), ["001", "002", "003", "004"]
+        )
+
+    def test_duplicate_nick_is_checked_at_registration(self):
+        """an unauthenticated nick holder gets 433 when later registering"""
+        squatter = self.connect()
+        squatter.sendall(b"NICK delayed\r\n")
+
+        owner = self.connect()
+        owner.sendall(
+            b"PASS testpass\r\n"
+            b"NICK delayed\r\n"
+            b"USER delayedu 0 * :Delayed User\r\n"
+        )
+        self.assertEqual(
+            self.codes_until(owner, "004"), ["001", "002", "003", "004"]
+        )
+
+        squatter.sendall(
+            b"PASS testpass\r\n"
+            b"USER squatteru 0 * :Squatter\r\n"
+        )
+        self.assertEqual(self.expect(squatter, "433")[1], "delayed")
+        self.expect_none(squatter, "001")
+
+        squatter.sendall(b"NICK delayed2\r\n")
+        self.assertEqual(
+            self.codes_until(squatter, "004"), ["001", "002", "003", "004"]
+        )
+
+    def test_privmsg_skips_unauthenticated_nick_holder(self):
+        """PRIVMSG reaches the authenticated owner, not the squatter"""
+        squatter = self.connect()
+        squatter.sendall(b"NICK routed\r\n")
+
+        owner = self.connect()
+        owner.sendall(
+            b"PASS testpass\r\n"
+            b"NICK routed\r\n"
+            b"USER routedu 0 * :Routed User\r\n"
+        )
+        self.codes_until(owner, "004")
+
+        sender = self.register("sender")
+        sender.sendall(b"PRIVMSG routed :hello\r\n")
+
+        self.assertEqual(self.expect(owner, "PRIVMSG"), ["routed", "hello"])
+        self.assertIsNone(
+            self.read_line(squatter, QUIET),
+            "message was delivered to the unauthenticated nickname holder",
+        )
+
     def test_retry_after_nick_in_use(self):
         """433, then another nick -> welcome"""
         self.register("jack")

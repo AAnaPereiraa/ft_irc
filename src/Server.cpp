@@ -645,16 +645,16 @@ static bool sameIrcCase(const std::string &first, const std::string &second)
     return (true);
 }
 
-Client *Server::findClientByNick(const std::string &nick) const
+Client *Server::findClientByNick(const std::string &nick, const Client *exclude) const
 {
-    for (std::map<int, Client *>::const_iterator it = _clients.begin();
-         it != _clients.end(); ++it)
+    for (std::map<int, Client *>::const_iterator it = _clients.begin(); it != _clients.end(); ++it)
     {
         Client *client = it->second;
 
-        // A leaving client no longer owns its nick: it can't be messaged
-        // or invited, and the nick can be taken again right away.
-        if (!client->isClosing() && client->hasNickname()
+        if (client != exclude
+            && !client->isClosing()
+            && client->hasNickname()
+            && (client->isRegistered() || client->hasAcceptedPassword())
             && sameIrcCase(client->getNickname(), nick))
             return (client);
     }
