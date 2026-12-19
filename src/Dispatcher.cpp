@@ -238,7 +238,7 @@ bool Dispatcher::rejectBeforeRegistration(Server &server, Client &client, const 
     if (name == "NOTICE")
         return (true);
 
-    if (name == "PASS" || name == "NICK" || name == "USER" || name == "CAP" || name == "WHO" || name == "PING" || name == "PONG" || name == "QUIT")
+    if (name == "PASS" || name == "NICK" || name == "USER" || name == "CAP" || name == "PING" || name == "PONG" || name == "QUIT")
         return (false);
 
     server.sendToClient(client, Reply::numeric(serverName, client, "451", "", "You have not registered"));

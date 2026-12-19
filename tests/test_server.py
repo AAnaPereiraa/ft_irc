@@ -1284,19 +1284,66 @@ class TestJoinPart(ChannelTestCase):
         self.assertEqual(params, ["#jp2"])
 
     def test_who_lists_channel_members(self):
-        """WHO #channel -> 352 for each member, then 315"""
+        """WHO #channel -> 352 for each member with status, then 315"""
         a, b = self.channel("#who1", "whoa", "whob")
         self.send(a, "WHO #who1")
 
-        members = set()
+        members = {}
         for _ in range(2):
             params = self.expect(a, "352")
             self.assertEqual(params[1], "#who1")
-            members.add(params[5])
+            members[params[5]] = params[6]
 
-        self.assertEqual(members, set(["whoa", "whob"]))
+        self.assertEqual(members, {"whoa": "H@", "whob": "H"})
         end = self.expect(a, "315")
         self.assertEqual(end[1], "#who1")
+
+    def test_who_unknown_targets_only_end_list(self):
+        """unknown channel and nickname targets return only 315"""
+        a, = self.channel("#who2", "who2user")
+
+        for target in ("#who-missing", "who2user"):
+            with self.subTest(target=target):
+                self.send(a, "WHO " + target)
+                raw = self.read_line(a, TIMEOUT)
+                self.assertIsNotNone(raw, "missing RPL_ENDOFWHO")
+                self.assertEqual(self.parse(raw)[0], "315")
+                self.assertEqual(self.parse(raw)[1][1], target)
+                self.assertIsNone(
+                    self.read_line(a, QUIET),
+                    "WHO returned an unexpected extra reply",
+                )
+
+    def test_who_without_target(self):
+        """WHO without a target returns 461"""
+        a = self.register("who3")
+        self.send(a, "WHO")
+        params = self.expect(a, "461")
+        self.assertEqual(params[1], "WHO")
+
+    def test_who_operator_filter(self):
+        """WHO #channel o returns only operators"""
+        op, member = self.channel("#who4", "whoop", "whomem")
+        self.send(op, "WHO #who4 o")
+
+        row = self.expect(op, "352")
+        self.assertEqual(row[1], "#who4")
+        self.assertEqual(row[5], "whoop")
+        self.assertEqual(row[6], "H@")
+
+        end = self.expect(op, "315")
+        self.assertEqual(end[1], "#who4")
+        self.assertIsNone(
+            self.read_line(op, QUIET),
+            "WHO operator filter returned another member",
+        )
+
+    def test_who_before_registration(self):
+        """WHO before registration returns 451"""
+        client = self.connect()
+        self.send(client, "WHO #who5")
+        params = self.expect(client, "451")
+        self.assertEqual(params[-1], "You have not registered")
 
     def test_channel_name_case_insensitive(self):
         """#CaseA and #casea are the same channel"""
