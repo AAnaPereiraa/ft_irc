@@ -362,13 +362,15 @@ bool Server::readFromClient(size_t index)
 
 	// 3. Whatever is left is an incomplete line, kept for the next recv().
 	//    A valid line is at most 512 bytes including "\r\n", so a leftover
-	//    of 512+ bytes can never become valid. Drop the client instead of
-	//    letting it grow the buffer forever.
+	//    of 512+ bytes can never become valid. Reply 417 and drop that line,
+	//    including the part still to come, so the buffer can't grow forever
+	//    and the client stays connected (HexChat's /msg sends long text as
+	//    a single line).
 	if (client->bufferSize() >= MAX_LINE_LEN)
 	{
-		std::cerr << "[fd " << fd << "] line too long, disconnecting" << std::endl;
-		disconnectClient(index);
-		return false;
+		std::cerr << "[fd " << fd << "] line too long, discarded" << std::endl;
+		sendToClient(*client, Reply::numeric(_serverName, *client, "417", "", "Input line was too long"));
+		client->discardLongLine();
 	}
 	return true;
 }

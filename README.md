@@ -35,6 +35,39 @@ make clean
 make fclean
 ```
 
+## Reference client
+
+Our reference client is [HexChat](https://hexchat.github.io/). It is the client used
+during evaluation, and the server is tested against it.
+
+Install it on Ubuntu with:
+
+```bash
+sudo apt install hexchat
+```
+
+Start the server, then connect from HexChat's input box:
+
+```text
+/server 127.0.0.1 <port> <password>
+```
+
+Or add the server permanently in **HexChat → Network List**:
+
+1. Click **Add** and name the network (for example, `ft_irc`).
+2. Click **Edit** and set the server to `127.0.0.1/<port>`.
+3. Untick **Use SSL for all the servers on this network**.
+4. Set **Login method** to **Server password (/PASS password)** and enter the server password.
+5. Click **Close**, then **Connect**.
+
+To see every line HexChat sends and receives, open **Window → Raw Log**.
+
+For quick tests without a client, `nc` works too (`-C` sends `\r\n` line endings):
+
+```bash
+nc -C 127.0.0.1 <port>
+```
+
 ## Collaboration workflow
 
 The `main` branch is protected. Work on a feature branch, push it to GitHub, and open

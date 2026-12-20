@@ -6,9 +6,10 @@ would, and checks what the server does. Only the Python standard library is
 used, so it runs anywhere python3 is installed (including GitHub Actions).
 
 The connection tests rely on what we can observe without replies: whether
-the server keeps a connection open or closes it. The rule we use is the
-512-byte line limit: a client whose buffer reaches 512 bytes without a '\\n'
-gets disconnected. That proves a client was accepted, polled and read, and
+the server keeps a connection open or closes it, and on one reply. The rule
+we use is the 512-byte line limit: a client whose buffer reaches 512 bytes
+without a '\\n' gets 417 (the rest of that line is thrown away, the client
+stays connected). That proves a client was accepted, polled and read, and
 that buffering works across several recv() calls.
 
 The fragmented input tests (#25) go further now that the server replies:
@@ -524,12 +525,28 @@ class IrcTestCase(unittest.TestCase):
         except ConnectionResetError:
             self.fail("server reset the connection")
 
+    def assert_gets_417(self, sock, check_open=True):
+        """A 417 (line too long) must arrive, and the connection stay open.
+        Only a client that was accepted, polled and read can get it."""
+        sock.settimeout(TIMEOUT)
+        got = b""
+        try:
+            while b" 417 " not in got:
+                chunk = sock.recv(4096)
+                if chunk == b"":
+                    self.fail("server closed the connection instead of 417")
+                got += chunk
+        except socket.timeout:
+            self.fail("no 417, got %r" % got[:80])
+        if check_open:
+            self.assert_still_open(sock)
+
     def assert_server_alive(self):
         self.assertIsNone(self.server.proc.poll(), "server process died")
         # A new client must still be served: prove it with an overlong line.
         s = self.connect()
         s.sendall(b"A" * MAX_LINE)
-        self.assert_closed_by_server(s)
+        self.assert_gets_417(s)
 
 
 class TestArguments(unittest.TestCase):
@@ -575,13 +592,14 @@ class TestConnections(IrcTestCase):
 
     def test_accepts_many_clients(self):
         """30 clients at once are all served"""
-        # Each client is only closed if the server accepted it, polled it
+        # Each client only gets 417 if the server accepted it, polled it
         # and read from it -- a connect() alone would just sit in the backlog.
         clients = [self.connect() for _ in range(30)]
         for c in clients:
             c.sendall(b"A" * MAX_LINE)
         for c in clients:
-            self.assert_closed_by_server(c)
+            self.assert_gets_417(c, check_open=False)
+        self.assert_still_open(clients[-1])
 
     def test_disconnect_does_not_affect_others(self):
         """a disconnect doesn't affect other clients"""
@@ -593,7 +611,7 @@ class TestConnections(IrcTestCase):
         time.sleep(0.1)
         for s in (a, c):
             s.sendall(b"A" * MAX_LINE)
-            self.assert_closed_by_server(s)
+            self.assert_gets_417(s)
 
     def test_client_closes_mid_line(self):
         """client closes in the middle of a line"""
@@ -632,11 +650,11 @@ class TestInputBuffering(IrcTestCase):
 
     def test_buffer_kept_between_recv(self):
         """data kept between recv() calls"""
-        # 300 + 300 bytes with no '\n': only overlong if the server kept
-        # the first 300 bytes while waiting for the rest.
+        # 300 + 300 bytes with no '\n': only overlong (417) if the server
+        # kept the first 300 bytes while waiting for the rest.
         s = self.connect()
         self.send_in_pieces(s, b"A" * 300, b"A" * 300)
-        self.assert_closed_by_server(s)
+        self.assert_gets_417(s)
 
     def test_buffer_cleared_after_line(self):
         """processed lines removed from buffer"""
@@ -681,11 +699,11 @@ class TestLineLimit(IrcTestCase):
         s.sendall(b"A" * (MAX_LINE - 1))
         self.assert_still_open(s)
 
-    def test_512_bytes_without_newline_disconnects(self):
-        """512 bytes without '\\n' disconnects"""
+    def test_512_bytes_without_newline_gets_417(self):
+        """512 bytes without '\\n' -> 417, connection kept"""
         s = self.connect()
         s.sendall(b"A" * MAX_LINE)
-        self.assert_closed_by_server(s)
+        self.assert_gets_417(s)
 
 
 class ReplyTestCase(IrcTestCase):
@@ -1148,12 +1166,61 @@ class TestParseErrors(ReplyTestCase):
 
     def test_line_too_long(self):
         """511 chars + '\\n' -> 417, connection kept"""
-        # 511 + "\r\n" would be 513 bytes and close the connection (Line
-        # limit), so only a bare '\n' can bring a too-long line this far.
+        # 511 + "\r\n" would be 513 bytes and be cut by the buffer limit
+        # (Line limit), so only a bare '\n' can bring it to the parser.
         s = self.register("ptl")
         s.sendall(b"PRIVMSG ptl :" + b"x" * (MAX_LINE - 1 - len("PRIVMSG ptl :")) + b"\n")
         self.assertEqual(self.expect(s, "417")[0], "ptl")
         self.assert_still_open(s)
+
+    def test_long_line_discarded_connection_kept(self):
+        """600-byte line -> one 417; next line works"""
+        s = self.register("pld")
+        s.sendall(b"PRIVMSG pld :" + b"x" * 600 + b"\r\nPING :after\r\n")
+        self.assertEqual(self.expect(s, "417")[0], "pld")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv PONG ircserv :after\r\n")
+        self.assertIsNone(self.read_line(s, QUIET), "more than one reply")
+        self.assert_still_open(s)
+
+    def test_tail_of_long_line_not_run(self):
+        """the end of a too-long line is never run as a command"""
+        # Without discarding, the bytes after the first 512 would be read
+        # as a new line: here a PING whose PONG must never come.
+        s = self.register("ptail")
+        s.sendall(b"A" * 600 + b" PING :tail\r\nPING :real\r\n")
+        self.expect(s, "417")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv PONG ircserv :real\r\n")
+        self.assertIsNone(self.read_line(s, QUIET), "tail of the long line was run")
+
+    def test_long_line_in_pieces(self):
+        """long line split over many sends: one 417, then normal"""
+        s = self.register("ppc")
+        self.send_in_pieces(s, b"PRIVMSG ppc :" + b"x" * 400, b"x" * 400, b"x" * 400,
+                            b"x\r\nPING :ok\r\n")
+        self.expect(s, "417")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv PONG ircserv :ok\r\n")
+        self.assertIsNone(self.read_line(s, QUIET), "more than one 417")
+
+    def test_endless_line_bounded(self):
+        """64 KB without '\\n': one 417, connection kept, memory bounded"""
+        s = self.register("pinf")
+        for _ in range(16):
+            s.sendall(b"z" * 4096)
+        self.expect(s, "417")
+        s.sendall(b"\nPING :end\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv PONG ircserv :end\r\n")
+
+    def test_long_private_message(self):
+        """HexChat /msg case: long PRIVMSG to a user -> 417 to sender only"""
+        a = self.register("plma")
+        b = self.register("plmb")
+        a.sendall(b"PRIVMSG plmb :" + b"y" * 700 + b"\r\n")
+        self.expect(a, "417")
+        self.assertIsNone(self.read_line(b, QUIET), "receiver got part of it")
+        a.sendall(b"PRIVMSG plmb :short one\r\n")
+        raw = self.read_line(b, TIMEOUT)
+        self.assertIsNotNone(raw, "sender can no longer talk")
+        self.assertEqual(self.parse(raw), ("PRIVMSG", ["plmb", "short one"]))
 
     def test_malformed_line_ignored(self):
         """malformed line (prefix only) -> no reply, connection kept"""
@@ -1183,11 +1250,31 @@ class TestRegistrationReview(ReplyTestCase):
         s.sendall(b"PASS testpass\r\nUSER first 0 * :First\r\nUSER second 0 * :Second\r\n")
         self.expect(s, "462")
 
+    def test_cap_support(self):
+        """CAP LS/LIST/REQ/END works before registration"""
+        s = self.connect()
+
+        s.sendall(b"CAP LS 302\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv CAP * LS :\r\n")
+
+        s.sendall(b"CAP LIST\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv CAP * LIST :\r\n")
+
+        s.sendall(b"CAP REQ :sasl\r\n")
+        self.assertEqual(self.read_line(s, TIMEOUT), b":ircserv CAP * NAK :sasl\r\n")
+
+        s.sendall(b"CAP END\r\n")
+        self.expect_none(s, "421")
+
+        s.sendall(b"PASS testpass\r\nNICK capnick\r\nUSER capnick 0 * :CAP User\r\n")
+        self.expect(s, "001")
+        self.assert_still_open(s)
+
     def test_unknown_command(self):
         """unknown command -> 421, registered or not"""
         # Agreed in #23 / #38: unknown commands get 421 even before
-        # registration (irssi/HexChat send CAP LS first and carry on).
-        for registered, line in ((False, b"FOO bar"), (False, b"CAP LS 302"),
+        # registration (some clients send CAP before registering).
+        for registered, line in ((False, b"FOO bar"),
                                  (True, b"FOO bar")):
             with self.subTest(registered=registered, line=line):
                 if registered:
@@ -1285,6 +1372,68 @@ class TestJoinPart(ChannelTestCase):
         source, params = self.expect_msg(a, "JOIN")
         self.assertTrue(source.startswith("jpb2!"), "JOIN source %r" % source)
         self.assertEqual(params, ["#jp2"])
+
+    def test_who_lists_channel_members(self):
+        """WHO #channel -> 352 for each member with status, then 315"""
+        a, b = self.channel("#who1", "whoa", "whob")
+        self.send(a, "WHO #who1")
+
+        members = {}
+        for _ in range(2):
+            params = self.expect(a, "352")
+            self.assertEqual(params[1], "#who1")
+            members[params[5]] = params[6]
+
+        self.assertEqual(members, {"whoa": "H@", "whob": "H"})
+        end = self.expect(a, "315")
+        self.assertEqual(end[1], "#who1")
+
+    def test_who_unknown_targets_only_end_list(self):
+        """unknown channel and nickname targets return only 315"""
+        a, = self.channel("#who2", "who2user")
+
+        for target in ("#who-missing", "who2user"):
+            with self.subTest(target=target):
+                self.send(a, "WHO " + target)
+                raw = self.read_line(a, TIMEOUT)
+                self.assertIsNotNone(raw, "missing RPL_ENDOFWHO")
+                self.assertEqual(self.parse(raw)[0], "315")
+                self.assertEqual(self.parse(raw)[1][1], target)
+                self.assertIsNone(
+                    self.read_line(a, QUIET),
+                    "WHO returned an unexpected extra reply",
+                )
+
+    def test_who_without_target(self):
+        """WHO without a target returns 461"""
+        a = self.register("who3")
+        self.send(a, "WHO")
+        params = self.expect(a, "461")
+        self.assertEqual(params[1], "WHO")
+
+    def test_who_operator_filter(self):
+        """WHO #channel o returns only operators"""
+        op, member = self.channel("#who4", "whoop", "whomem")
+        self.send(op, "WHO #who4 o")
+
+        row = self.expect(op, "352")
+        self.assertEqual(row[1], "#who4")
+        self.assertEqual(row[5], "whoop")
+        self.assertEqual(row[6], "H@")
+
+        end = self.expect(op, "315")
+        self.assertEqual(end[1], "#who4")
+        self.assertIsNone(
+            self.read_line(op, QUIET),
+            "WHO operator filter returned another member",
+        )
+
+    def test_who_before_registration(self):
+        """WHO before registration returns 451"""
+        client = self.connect()
+        self.send(client, "WHO #who5")
+        params = self.expect(client, "451")
+        self.assertEqual(params[-1], "You have not registered")
 
     def test_channel_name_case_insensitive(self):
         """#CaseA and #casea are the same channel"""
@@ -2272,6 +2421,32 @@ class TestRegistrationEdges(ReplyTestCase):
         raw = self.read_line(s, TIMEOUT)
         self.assertIsNotNone(raw, "no reply to NICK")
         self.assertEqual(self.parse(raw), ("NICK", ["CASEY"]))
+
+    def test_late_pass_does_not_share_nick(self):
+        """NICK, then PASS after another user took the nick: no shared nick"""
+        # The holder sends NICK before PASS. Then someone registers with
+        # that nick, and only then does the holder send PASS.
+        holder = self.connect()
+        holder.sendall(b"NICK lena\r\n")
+        owner = self.register("lena")
+        # PING makes sure the server has handled the PASS before we go on.
+        holder.sendall(b"PASS testpass\r\nPING :sync\r\n")
+        self.expect(holder, "PONG")
+
+        # Messages for "lena" still reach the registered owner.
+        sender = self.register("lsender")
+        sender.sendall(b"PRIVMSG lena :hello\r\n")
+        self.assertEqual(self.expect(owner, "PRIVMSG"), ["lena", "hello"])
+
+        # The owner can still change the case of its own nick.
+        owner.sendall(b"NICK LENA\r\n")
+        self.assertEqual(self.expect(owner, "NICK"), ["LENA"])
+
+        # The holder is never welcomed as "lena", but can pick another nick.
+        holder.sendall(b"USER lenah 0 * :Holder\r\n")
+        self.expect_none(holder, "001")
+        holder.sendall(b"NICK lena2\r\n")
+        self.assertEqual(self.expect(holder, "001")[0], "lena2")
 
     def test_commands_are_case_insensitive(self):
         """lowercase pass / nick / user / ping work"""

@@ -22,11 +22,14 @@ struct CommandEntry
 static bool handlePing(Server &server, Client &client, const Command &command, const std::string &serverName);
 static bool handlePong(Server &server, Client &client, const Command &command, const std::string &serverName);
 static bool handleQuit(Server &server, Client &client, const Command &command, const std::string &serverName);
+static bool handleCap(Server &server, Client &client, const Command &command, const std::string &serverName);
 
 static const CommandEntry commands[] = {
     {"PASS", Registration::handlePass},
     {"NICK", Registration::handleNick},
     {"USER", Registration::handleUser},
+    {"WHO", ChannelHandler::handleWho},
+    {"CAP", handleCap},
     {"PING", handlePing},
     {"PONG", handlePong},
     {"QUIT", handleQuit},
@@ -151,6 +154,52 @@ static bool handleQuit(Server &, Client &client, const Command &command, const s
     return (true);
 }
 
+static bool handleCap(Server &server, Client &client, const Command &command, const std::string &serverName)
+{
+    const std::vector<std::string> &params = command.getParams();
+
+    if (params.empty())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "410", "CAP", "Invalid CAP command"));
+        return (false);
+    }
+
+    std::string subcommand = params[0];
+    for (std::string::size_type i = 0; i < subcommand.size(); ++i)
+        subcommand[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(subcommand[i])));
+
+    if (subcommand == "LS")
+    {
+        // This server currently offers no IRCv3 capabilities.
+        server.sendToClient(client, ":" + serverName + " CAP * LS :");
+        return (true);
+    }
+
+    if (subcommand == "LIST")
+    {
+        server.sendToClient(client, ":" + serverName + " CAP * LIST :");
+        return (true);
+    }
+
+    if (subcommand == "REQ")
+    {
+        if (params.size() < 2)
+        {
+            server.sendToClient(client, Reply::numeric(serverName, client, "410", "REQ", "Invalid CAP command"));
+            return (false);
+        }
+
+        server.sendToClient(client, ":" + serverName + " CAP * NAK :" + params[1]);
+        return (true);
+    }
+
+    if (subcommand == "END")
+        return (true);
+
+    server.sendToClient(client, Reply::numeric(serverName, client, "410", subcommand, "Invalid CAP command"));
+    return (false);
+}
+
 static const CommandEntry *findCommand(const std::string &name)
 {
     for (std::size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i)
@@ -189,7 +238,7 @@ bool Dispatcher::rejectBeforeRegistration(Server &server, Client &client, const 
     if (name == "NOTICE")
         return (true);
 
-    if (name == "PASS" || name == "NICK" || name == "USER" || name == "PING" || name == "PONG" || name == "QUIT")
+    if (name == "PASS" || name == "NICK" || name == "USER" || name == "CAP" || name == "PING" || name == "PONG" || name == "QUIT")
         return (false);
 
     server.sendToClient(client, Reply::numeric(serverName, client, "451", "", "You have not registered"));

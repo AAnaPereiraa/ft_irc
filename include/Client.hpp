@@ -18,6 +18,11 @@ class Client
 		// stays here across poll() iterations until a full line has arrived.
 		std::string	_inBuffer;
 
+		// True after a line went over 512 bytes: everything up to the next
+		// '\n' is the rest of that line and is thrown away, so its tail is
+		// never run as a command.
+		bool		_discardingLine;
+
 		// Bytes queued for this client but not yet accepted by send().
 		// send() may take only part of what we give it (the kernel's socket
 		// buffer is full), so the rest waits here for the next POLLOUT.
@@ -63,6 +68,10 @@ class Client
 
 		// Bytes still waiting for their line terminator.
 		size_t				bufferSize() const;
+
+		// Drops the unfinished line in the buffer and ignores what is left
+		// of it (everything up to and including the next '\n').
+		void				discardLongLine();
 
 		// Queues one IRC message. `msg` is given WITHOUT "\r\n": it is
 		// appended here so no reply can ever forget its terminator.

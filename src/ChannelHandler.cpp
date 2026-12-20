@@ -561,6 +561,62 @@ bool ChannelHandler::handleJoin(Server &server, Client &client, const Command &c
     return (joined);
 }
 
+bool ChannelHandler::handleWho(Server &server, Client &client, const Command &command, const std::string &serverName)
+{
+    const std::vector<std::string> &params = command.getParams();
+
+    if (params.empty() || params[0].empty())
+    {
+        server.sendToClient(client, Reply::numeric(serverName, client, "461", "WHO", "Not enough parameters"));
+        return (false);
+    }
+
+    const std::string &target = params[0];
+    Channel *channel = server.findChannelByName(target);
+
+    if (channel != NULL)
+    {
+        const bool operatorsOnly = params.size() > 1 && params[1] == "o";
+        const std::set<Client *> &members = channel->getMembers();
+
+        for (std::set<Client *>::const_iterator it = members.begin(); it != members.end(); ++it)
+        {
+            Client *member = *it;
+
+            if (operatorsOnly && !channel->isOperator(*member))
+                continue;
+
+            std::string status = "H";
+            if (channel->isOperator(*member))
+                status += "@";
+
+            std::string prefix =
+                ":" + serverName + " 352 " + client.getNickname() + " " +
+                channel->getName() + " " +
+                member->getUsername() + " " +
+                member->getHostname() + " " +
+                serverName + " " +
+                member->getNickname() + " " +
+                status + " :0 ";
+
+            const std::size_t maxContent = MAX_LINE_LEN - 2;
+            if (prefix.size() > maxContent)
+                continue;
+
+            std::string realName = member->getRealName();
+            const std::size_t available = maxContent - prefix.size();
+
+            if (realName.size() > available)
+                realName.resize(available);
+
+            server.sendToClient(client, prefix + realName);
+        }
+    }
+
+    server.sendToClient(client, Reply::numeric(serverName, client, "315", target, "End of /WHO list"));
+    return (true);
+}
+
 // Handles channel MODE queries and changes for i, t, k, o and l.
 bool ChannelHandler::handleMode(Server &server, Client &client, const Command &command, const std::string &serverName)
 {
