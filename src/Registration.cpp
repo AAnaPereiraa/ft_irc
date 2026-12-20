@@ -65,6 +65,15 @@ bool Registration::handlePass(Server &server, Client &client, const Command &com
     }
 
     client.markPasswordAccepted();
+
+    if (client.hasNickname() && server.findClientByNick(client.getNickname(), &client) != NULL)
+    {
+        const std::string nickname = client.getNickname();
+
+        client.setNickname("");
+        server.sendToClient(client, Reply::numeric(serverName, client, "433", nickname, "Nickname is already in use"));
+    }
+
     return (true);
 }
 
@@ -85,7 +94,7 @@ bool Registration::handleUser(Server &server, Client &client, const Command &com
         return (false);
     }
 
-    if (!client.hasAcceptedPassword())
+    if (!client.hasAcceptedPassword() && client.hasNickname())
     {
         server.sendToClient(client, Reply::numeric(
             serverName, client, "464", "", "Password required"));
@@ -114,7 +123,8 @@ bool Registration::handleUser(Server &server, Client &client, const Command &com
 
 bool Registration::handleNick(Server &server, Client &client, const Command &command, const std::string &serverName)
 {
-    if (!client.isRegistered() && !client.hasAcceptedPassword())
+    if (!client.isRegistered() && !client.hasAcceptedPassword()
+        && client.hasUserInfo())
     {
         server.sendToClient(client, Reply::numeric(serverName, client, "464", "", "Password required"));
         return (false);

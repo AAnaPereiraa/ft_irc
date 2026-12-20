@@ -272,6 +272,19 @@ bool Dispatcher::dispatch(Server &server, Client &client, const Command &command
             return (true);
         }
 
+        if (accepted && !client.isRegistered() && client.hasNickname() && client.hasAcceptedPassword() && client.hasUserInfo())
+        {
+            const std::string nickname = client.getNickname();
+            Client *owner = server.findClientByNick(nickname, &client);
+
+            if (owner != NULL)
+            {
+                client.setNickname("");
+                server.sendToClient(client, Reply::numeric(serverName, client, "433", nickname, "Nickname is already in use"));
+                return (true);
+            }
+        }
+
         if (accepted && client.tryCompleteRegistration())
         {
             server.sendToClient(client, Reply::welcome(serverName, client, client.getHostname()));
