@@ -2332,6 +2332,32 @@ class TestRegistrationEdges(ReplyTestCase):
         self.assertIsNotNone(raw, "no reply to NICK")
         self.assertEqual(self.parse(raw), ("NICK", ["CASEY"]))
 
+    def test_late_pass_does_not_share_nick(self):
+        """NICK, then PASS after another user took the nick: no shared nick"""
+        # The holder sends NICK before PASS. Then someone registers with
+        # that nick, and only then does the holder send PASS.
+        holder = self.connect()
+        holder.sendall(b"NICK lena\r\n")
+        owner = self.register("lena")
+        # PING makes sure the server has handled the PASS before we go on.
+        holder.sendall(b"PASS testpass\r\nPING :sync\r\n")
+        self.expect(holder, "PONG")
+
+        # Messages for "lena" still reach the registered owner.
+        sender = self.register("lsender")
+        sender.sendall(b"PRIVMSG lena :hello\r\n")
+        self.assertEqual(self.expect(owner, "PRIVMSG"), ["lena", "hello"])
+
+        # The owner can still change the case of its own nick.
+        owner.sendall(b"NICK LENA\r\n")
+        self.assertEqual(self.expect(owner, "NICK"), ["LENA"])
+
+        # The holder is never welcomed as "lena", but can pick another nick.
+        holder.sendall(b"USER lenah 0 * :Holder\r\n")
+        self.expect_none(holder, "001")
+        holder.sendall(b"NICK lena2\r\n")
+        self.assertEqual(self.expect(holder, "001")[0], "lena2")
+
     def test_commands_are_case_insensitive(self):
         """lowercase pass / nick / user / ping work"""
         s = self.connect()
