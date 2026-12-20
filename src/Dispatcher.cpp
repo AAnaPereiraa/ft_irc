@@ -28,6 +28,7 @@ static const CommandEntry commands[] = {
     {"PASS", Registration::handlePass},
     {"NICK", Registration::handleNick},
     {"USER", Registration::handleUser},
+    {"WHO", ChannelHandler::handleWho},
     {"CAP", handleCap},
     {"PING", handlePing},
     {"PONG", handlePong},

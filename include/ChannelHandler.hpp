@@ -63,6 +63,9 @@ class ChannelHandler
 
         // Kicks one or more users from their channel or channels.
         static bool handleKick(Server &server, Client &client, const Command &command, const std::string &serverName);
+
+        // Replies with RPL_WHOREPLY (352) and RPL_ENDOFWHO (315).
+        static bool handleWho(Server &server, Client &client, const Command &command, const std::string &serverName);
 };
 
 #endif
