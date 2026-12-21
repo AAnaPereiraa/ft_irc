@@ -22,7 +22,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10       # a hanging test must not block the PR forever
+    timeout-minutes: 15       # a hanging test must not block the PR forever
 
     steps:
       - name: Check out repository

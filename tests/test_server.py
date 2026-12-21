@@ -49,11 +49,14 @@ Run:
 
     python3 tests/test_server.py --help    # all options
     python3 tests/test_server.py LineLimit # only tests whose name matches
+    CLIENTS=10000 python3 tests/test_server.py ManyClients   # more clients
 """
 
 import argparse
 import os
 import re
+import resource
+import selectors
 import shutil
 import signal
 import socket
@@ -2821,6 +2824,157 @@ class TestStress(ChannelTestCase):
         self.assert_no_reply(b)
 
 
+class TestManyClients(ChannelTestCase):
+    """thousands of clients connected at the same time"""
+    title = "Many clients"
+
+    GROUP = 50          # clients per channel in the crowd test
+    BATCH = 250         # clients connecting at once
+    SPARE_FDS = 50      # stdin, logs, listening socket, valgrind...
+    # Longest silence allowed. The server queues the replies to thousands of
+    # clients before it sends any, so TIMEOUT would be too short.
+    STALL = 45
+
+    @classmethod
+    def setUpClass(cls):
+        # One fd per client, here and in the server: allow as many as the
+        # system does. The server inherits the limit, so do it before start().
+        cls.old_limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+        hard = cls.old_limit[1]
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+
+        cls.crowd = int(os.environ.get("CLIENTS", 1000 if USE_VALGRIND else 5000))
+        cls.one_channel = min(cls.crowd, 200 if USE_VALGRIND else 1000)
+        note = ""
+        if hard != resource.RLIM_INFINITY and cls.crowd > hard - cls.SPARE_FDS:
+            cls.crowd = hard - cls.SPARE_FDS
+            cls.one_channel = min(cls.one_channel, cls.crowd)
+            note = " (this system allows only %d open files)" % hard
+        # Shown next to the group title.
+        cls.__doc__ = "%d clients at once, %d in one channel%s" % (cls.crowd, cls.one_channel, note)
+        try:
+            super().setUpClass()
+        except BaseException:
+            resource.setrlimit(resource.RLIMIT_NOFILE, cls.old_limit)
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, cls.old_limit)
+
+    def collect(self, socks, token, each):
+        """Read from all `socks` at the same time until every one got `each`
+        lines containing `token`. Returns {socket: its complete lines}.
+
+        Fails when nothing at all arrives for STALL seconds, so a slow
+        machine only makes it slower."""
+        lines = {s: [] for s in socks}
+        found = {s: 0 for s in socks}
+        missing = len(socks)
+        last_data = time.time()
+        with selectors.DefaultSelector() as sel:
+            for s in socks:
+                sel.register(s, selectors.EVENT_READ)
+            while missing:
+                for key, _ in sel.select(0.1):
+                    s = key.fileobj
+                    chunk = s.recv(65536)
+                    if chunk == b"":
+                        self.fail("server closed a connection")
+                    last_data = time.time()
+                    whole = (self.inbox.get(s, b"") + chunk).split(b"\n")
+                    self.inbox[s] = whole.pop()     # unfinished line
+                    lines[s] += whole
+                    before = found[s]
+                    found[s] += sum(token in line for line in whole)
+                    if before < each <= found[s]:
+                        missing -= 1
+                        sel.unregister(s)
+                if missing and time.time() - last_data > self.STALL:
+                    self.fail("%d of %d clients did not get %d x %r"
+                              % (missing, len(socks), each, token))
+        return lines
+
+    def connect_crowd(self, prefix, count):
+        """Register `count` clients, BATCH at a time."""
+        clients = []
+        for start in range(0, count, self.BATCH):
+            batch = []
+            for i in range(start, min(start + self.BATCH, count)):
+                s = self.connect()
+                self.send(s, "PASS " + PASSWORD, "NICK %s%d" % (prefix, i), "USER user 0 * :Real Name")
+                batch.append(s)
+            self.collect(batch, b" 004 ", 1)
+            clients += batch
+        return clients
+
+    def chat(self, prefix, clients, group):
+        """Clients join channels of `group` members and all talk at once.
+        Each must get every other member's message exactly once."""
+        for i, s in enumerate(clients):
+            self.send(s, "JOIN #%s%d" % (prefix, i // group))
+        self.collect(clients, b" 366 ", 1)
+        for i, s in enumerate(clients):
+            self.send(s, "PRIVMSG #%s%d :from-%d" % (prefix, i // group, i))
+
+        members = [range(i - i % group, min(i - i % group + group, len(clients)))
+                   for i in range(len(clients))]
+        got = {s: [] for s in clients}
+        # Members of a smaller last channel expect fewer messages.
+        by_size = {}
+        for i, s in enumerate(clients):
+            by_size.setdefault(len(members[i]) - 1, []).append(s)
+        for size, socks in by_size.items():
+            if size:
+                for s, lines in self.collect(socks, b" PRIVMSG ", size).items():
+                    got[s] += lines
+        # PONG comes after everything queued before it: catches duplicates.
+        for s in clients:
+            self.send(s, "PING :end")
+        for s, lines in self.collect(clients, b" PONG ", 1).items():
+            got[s] += lines
+
+        for i, s in enumerate(clients):
+            senders = sorted(int(line.rsplit(b"from-", 1)[1]) for line in got[s] if b" PRIVMSG " in line)
+            if senders != [m for m in members[i] if m != i]:
+                self.fail("client %d got %d messages, expected %d different ones"
+                          % (i, len(senders), len(members[i]) - 1))
+
+    def test_crowd(self):
+        """a crowd connected at once, chatting in channels of 50, then cut off"""
+        clients = self.connect_crowd("c", self.crowd)
+        self.chat("crowd", clients, self.GROUP)
+
+        for s in clients:       # RST from everyone at the same time
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            s.close()
+        # The nick is free again only once the last client was cleaned up.
+        w = self.connect()
+        self.send(w, "PASS " + PASSWORD, "USER user 0 * :Real Name")
+        deadline = time.time() + self.STALL
+        while True:
+            self.send(w, "NICK c%d" % (self.crowd - 1))
+            raw = self.read_line(w, self.STALL)
+            self.assertIsNotNone(raw, "no reply after the crowd left")
+            if self.parse(raw)[0] == "001":
+                break
+            self.assertLess(time.time(), deadline, "the crowd was not cleaned up")
+            time.sleep(0.05)
+        self.expect(w, "004")
+        for i in (0, (self.crowd - 1) // self.GROUP):   # channels freed too
+            self.assertEqual(self.join(w, "#crowd%d" % i), ["@c%d" % (self.crowd - 1)])
+        self.assert_server_alive()
+
+    def test_one_channel(self):
+        """a crowd in one channel: everyone gets everyone's message once"""
+        clients = self.connect_crowd("o", self.one_channel)
+        self.chat("one", clients, self.one_channel)
+        self.assert_server_alive()
+
+
 class TestShutdown(unittest.TestCase):
     """SIGINT / SIGTERM exit 0 and free everything"""
     title = "Shutdown"
@@ -2906,7 +3060,8 @@ TEST_CLASSES = [TestArguments, TestConnections, TestInputBuffering, TestLineLimi
                 TestFragmentedInput,
                 TestChannelModeReview, TestInviteReview, TestPrivmsgReview,
                 TestRegistrationEdges, TestNickChange, TestChannelEdges, TestMessageEdges,
-                TestMultipleClients, TestStress, TestShutdown]
+                TestMultipleClients, TestStress, TestManyClients,
+                TestShutdown]
 
 
 # ===========================================================================
