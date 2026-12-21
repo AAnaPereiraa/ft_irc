@@ -10,9 +10,17 @@ together to form a network.
 
 ## Description
 
-This project implements an IRC server in C++98. The server accepts TCP connections,
-authenticates clients with a password, and will support IRC users, channels, messages,
-and operator commands required by the 42 `ft_irc` subject.
+This project implements an IRC server in C++98. Its goal is to understand how a network
+server works: TCP sockets, non-blocking I/O, and serving many clients from one process
+with a single `poll()`.
+
+The server supports:
+
+- **Registration:** connection password, nickname and username (`PASS`, `NICK`, `USER`)
+- **Channels:** `JOIN`, `PART`, `WHO`
+- **Messages:** `PRIVMSG` and `NOTICE`, to a user or a channel
+- **Channel operators:** `KICK`, `INVITE`, `TOPIC` and `MODE` (`i`, `t`, `k`, `o`, `l`)
+- **Connection:** `CAP`, `PING`, `PONG`, `QUIT`
 
 ## Instructions
 
@@ -84,10 +92,22 @@ files such as `ircserv`, object files, or dependency files.
 
 ## Resources
 
+- [RFC 2811: Internet Relay Chat: Channel Management](https://www.rfc-editor.org/rfc/rfc2811)
 - [RFC 2812: Internet Relay Chat: Client Protocol](https://www.rfc-editor.org/rfc/rfc2812)
 - [Linux `poll` documentation](https://man7.org/linux/man-pages/man2/poll.2.html)
 - [42 `ft_irc` subject](./en.subject.pdf)
 
-AI was used to clarify the subject requirements, discuss implementation choices, and
-review build configuration. All generated suggestions are reviewed, tested, and
-understood by the project contributors.
+### How AI was used
+
+We used Claude and GitHub Copilot for these tasks:
+
+| Task | Parts of the project |
+|---|---|
+| Understanding the subject and the RFCs, discussing implementation choices | Whole project |
+| Writing code | Connecting the command dispatcher to the event loop, sending queued replies before closing a client, the `417` reply for long lines; help with the welcome replies, `NOTICE`, `INVITE`, and the `JOIN`/`PART` helpers |
+| Writing tests | Integration tests in `tests/test_server.py` |
+| Reviewing code and finding bugs | Pull requests, and checks against the subject |
+| Project setup and documentation | Initial project files, collaboration workflow, `README.md`, `docs/` |
+
+The project contributors reviewed and tested the AI-generated code and are responsible
+for understanding all of it.
