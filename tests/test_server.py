@@ -1711,7 +1711,7 @@ class TestInvite(ChannelTestCase):
         self.send(b, "INVITE ivc2 #iv2")
         self.expect(b, "482")
 
-    def test_member_invites_open_channel(self):
+    def test_member_cannot_invite_open_channel(self):
         """non-operator INVITE on an open channel -> 482"""
         a, b = self.channel("#iv3", "iva3", "ivb3")
         c = self.register("ivc3")
