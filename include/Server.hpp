@@ -41,7 +41,7 @@ class Server
 		void	closeListeningSocket();
 		void	failListeningSocket(const std::string &step);
 
-		void	acceptClients();
+		void	acceptClient();
 		bool	readFromClient(size_t index);
         void	notifyDisconnect(Client &departing, const std::string &reason);
 		// The one-argument overload uses the default disconnect reason.
