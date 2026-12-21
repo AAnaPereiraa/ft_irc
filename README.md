@@ -95,7 +95,7 @@ files such as `ircserv`, object files, or dependency files.
 - [RFC 2811: Internet Relay Chat: Channel Management](https://www.rfc-editor.org/rfc/rfc2811)
 - [RFC 2812: Internet Relay Chat: Client Protocol](https://www.rfc-editor.org/rfc/rfc2812)
 - [Linux `poll` documentation](https://man7.org/linux/man-pages/man2/poll.2.html)
-- [42 `ft_irc` subject](./en.subject.pdf)
+- [42 `ft_irc` subject]
 
 ### How AI was used
 
