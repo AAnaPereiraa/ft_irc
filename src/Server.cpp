@@ -36,6 +36,10 @@ static volatile sig_atomic_t g_running = 1;
 // (The usual fixes -- self-pipe, ppoll, signalfd -- are not allowed.)
 static const int POLL_TIMEOUT_MS = 1000;
 
+// QUIT reason when the client gave none. Built once at startup, so that
+// disconnecting a client never needs new memory.
+static const std::string DEFAULT_REASON = "Client disconnected";
+
 static void handleStopSignal(int signum)
 {
 	(void)signum;
@@ -328,32 +332,57 @@ bool Server::readFromClient(size_t index)
 		// End of input: the client will send nothing more, but it may still
 		// be reading (`nc -N`, shutdown(SHUT_WR)). Send what is queued for
 		// it first. An unfinished line left in its buffer is dropped.
-		return closeAfterFlush(index, "Client disconnected");
+		return closeAfterFlush(index, DEFAULT_REASON);
 	}
 
+	// Storing or handling the data can run out of memory (std::bad_alloc).
+	// Only this client is dropped, which also frees its buffers; the server
+	// and everyone else carry on.
+	Client *client = _clients[fd];
+	try
+	{
+		processInput(*client, buffer, static_cast<size_t>(bytes));
+	}
+	catch (const std::exception &e)
+	{
+		std::cerr << "[fd " << fd << "] dropped: " << e.what() << std::endl;
+		disconnectClient(index);
+		return false;
+	}
+
+	// Closed here and not in processInput(): this may delete the client, so
+	// it must stay outside the try block.
+	if (client->hasQuitRequest())
+		return closeAfterFlush(index, client->getQuitReason());
+	return true;
+}
+
+// Stores the received bytes and handles every complete line. Stops at QUIT.
+// Throws std::bad_alloc when out of memory; readFromClient() catches it.
+void Server::processInput(Client &client, const char *data, size_t len)
+{
 	// 1. Append: never process the raw recv() chunk directly, it may be
 	//    half a message or several messages glued together.
-	Client *client = _clients[fd];
-	client->appendToBuffer(buffer, static_cast<size_t>(bytes));
+	client.appendToBuffer(data, len);
 
 	// 2. Process every complete line currently in the buffer.
 	std::string line;
-	while (client->extractLine(line))
+	while (client.extractLine(line))
 	{
-		handleLine(*client, line);
+		handleLine(client, line);
 
 		// QUIT is handled after dispatch, before processing another line.
 		// RFC 2812 3.1.7: the server acknowledges QUIT with ERROR. It is
 		// queued after the replies to earlier lines, and all of it is sent
 		// before the socket is closed.
-		if (client->hasQuitRequest())
+		if (client.hasQuitRequest())
 		{
-			const std::string head = "ERROR :Closing Link: " + client->getHostname() + " (";
-			const std::string &reason = client->getQuitReason();
+			const std::string head = "ERROR :Closing Link: " + client.getHostname() + " (";
+			const std::string &reason = client.getQuitReason();
 
 			if (head.size() + 1 <= MAX_LINE_LEN - 2)
-				sendToClient(*client, head + reason.substr(0, MAX_LINE_LEN - 2 - head.size() - 1) + ")");
-			return closeAfterFlush(index, reason);
+				sendToClient(client, head + reason.substr(0, MAX_LINE_LEN - 2 - head.size() - 1) + ")");
+			return;
 		}
 	}
 
@@ -363,13 +392,12 @@ bool Server::readFromClient(size_t index)
 	//    including the part still to come, so the buffer can't grow forever
 	//    and the client stays connected (HexChat's /msg sends long text as
 	//    a single line).
-	if (client->bufferSize() >= MAX_LINE_LEN)
+	if (client.bufferSize() >= MAX_LINE_LEN)
 	{
-		std::cerr << "[fd " << fd << "] line too long, discarded" << std::endl;
-		sendToClient(*client, Reply::numeric(_serverName, *client, "417", "", "Input line was too long"));
-		client->discardLongLine();
+		std::cerr << "[fd " << client.getFd() << "] line too long, discarded" << std::endl;
+		sendToClient(client, Reply::numeric(_serverName, client, "417", "", "Input line was too long"));
+		client.discardLongLine();
 	}
-	return true;
 }
 
 // Handles one complete IRC line (terminator already stripped).
@@ -529,7 +557,7 @@ void Server::notifyDisconnect(Client &departing, const std::string &reason)
 // Closes the client's socket, frees the Client and removes its poll entry.
 void Server::disconnectClient(size_t index)
 {
-	disconnectClient(index, "Client disconnected");
+	disconnectClient(index, DEFAULT_REASON);
 }
 
 void Server::disconnectClient(size_t index, const std::string &reason)

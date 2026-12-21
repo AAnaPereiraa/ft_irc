@@ -43,6 +43,7 @@ class Server
 
 		void	acceptClient();
 		bool	readFromClient(size_t index);
+		void	processInput(Client &client, const char *data, size_t len);
         void	notifyDisconnect(Client &departing, const std::string &reason);
 		// The one-argument overload uses the default disconnect reason.
         void	disconnectClient(size_t index);
