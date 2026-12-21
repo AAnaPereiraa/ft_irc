@@ -10,8 +10,8 @@ section 18 out loud.
 > Diagrams are Mermaid. They render on GitHub, and in VS Code with the
 > Markdown preview (`Ctrl+Shift+V`) or a Mermaid preview extension.
 >
-> **Last updated:** Dec 21, 2026. It describes the code with one `accept()` per
-> `poll()` (branch `fix/one-accept-per-poll`).
+> **Last updated:** Dec 21, 2026, to match `main` after PR #85 (`MODE -k` works
+> without the key).
 
 There is also an [interactive study page](https://claude.ai/artifact/8avPGiciZQNtPE3sZx4Wxj),
 but it's **out of date**. Trust this guide where they differ.
@@ -114,8 +114,12 @@ grep -nE '^[^/]*\b(poll|accept|recv|send|fcntl)\(' src/*.cpp
 | Listens on all interfaces | `ss -ltn sport = :6667` shows `0.0.0.0:6667`. In the code: `INADDR_ANY`. You can also connect from another computer using your IP. |
 | `nc` works | `nc -C 127.0.0.1 6667`, then the lines below |
 | Reference client | **HexChat**: `/server 127.0.0.1 6667 pw` (section 16) |
-| Several clients at once | HexChat plus two `nc` windows in the same channel |
+| Several clients at once | HexChat plus two `nc` windows in the same channel. For a crowd: `python3 tests/test_server.py --no-valgrind ManyClients` (5,000 clients, about 15 s) |
 | Channel messages reach everyone else | Send from each one. The sender gets nothing back: that's normal IRC |
+
+**"How many clients can it handle?"** *"There's no fixed limit in our code. We
+tested 5,000 at once, and 1,000 talking in the same channel, with no message lost.
+The real limit is how many open files the system allows: one per client."*
 
 ```
 PASS pw
@@ -188,7 +192,7 @@ created `#t`). `carl` is outside the channel.
 | `MODE #t +t` | `482` | bob's `TOPIC #t :x` now gets `482` |
 | `TOPIC #t :new` | allowed **without** `+t`, `482` with it | everyone sees the new topic |
 | `MODE #t +k secret` | `482` | `JOIN #t` gets `475`; `JOIN #t secret` works |
-| `MODE #t -k secret` | `482` | key removed. **The parameter is required** (see D) |
+| `MODE #t -k` | `482` | key removed; members see `MODE #t -k secret`. `MODE #t -k secret` works too |
 | `MODE #t +l 2` | `482` | the third client gets `471` |
 | `MODE #t -l` | `482` | limit removed |
 | `MODE #t +o bob` | `482` | bob is an operator too |
@@ -217,7 +221,7 @@ fixed.
 
 | Limit | What to say or do |
 |---|---|
-| `MODE #t -k` without a parameter gets `461` | "RFC 2812 shows `-k` with the key." Type `MODE #t -k secret`. We don't compare the key: any value removes it. |
+| `MODE #t -k wrong` also removes the key | "Only operators can do it, and they can see the key anyway with `MODE #t`." |
 | A regular member can `INVITE` when the channel isn't `+i` | "RFC 2812 3.2.7 only limits INVITE to operators on invite-only channels." The subject lists INVITE as an operator command, so expect the question. |
 | `MODE #t i` (no sign) gets `461` | Always type `+` or `-`. |
 | Usernames over 10 characters get `400`, so registration doesn't finish | Use a short username in `nc` and in HexChat. |
@@ -225,8 +229,9 @@ fixed.
 | `NAMES`, `LIST`, `WHOIS` get `421` | The subject doesn't ask for them. `JOIN` already sends the names. |
 | `MODE <your nick> +i` gets no answer | User modes aren't in the subject. |
 | No size limit on `_outBuffer` | The scale wants a suspended client to get **all** stored messages, so we don't drop any. |
+| The server gets slow with many thousands of clients | `setPollOut()` searches the client list for every queued message. With 10,000 clients all joining at once, it goes quiet for a few seconds, but loses nothing. |
 | Out of memory outside a command handler | `dispatch()` catches errors in handlers. Elsewhere (for example adding to `_inBuffer`), the exception reaches `main`, which cleans up and exits with 1. |
-| No free fds left (thousands of clients) | `accept()` keeps failing, so the loop uses 100% CPU until a client leaves. Then it recovers. |
+| No open files left (check with `ulimit -n`; 1,024 allows about 1,000 clients) | `accept()` keeps failing, so the loop uses 100% CPU until a client leaves. Then it recovers. |
 
 ## E. Practise a small modification
 
@@ -262,7 +267,7 @@ already checks that for every command in the table.
 | Change the welcome message | `Reply::welcome()` |
 | Only operators may `INVITE`, always | the `isInviteOnly()` condition in `ChannelHandler::handleInvite()` |
 | New channels start with `+t` | the `Channel` constructor |
-| `MODE #t -k` without a parameter | `handleMode()`: both places that decide whether `k` takes a parameter |
+| `MODE #t i` without a sign means `+i` | `handleMode()`: the starting value of `sign`, set in two places |
 | Print each client's nick when it disconnects | `Server::disconnectClient()`, **before** the `delete` |
 | Allow longer nicknames | `handleNick()`, but also find every other place that assumes 9 |
 
@@ -1034,7 +1039,9 @@ operator (`@`). When the last member leaves, the channel is deleted.
 | `MODE #a +i-t+k+o+l ...` | changes modes; the change is sent to all members | `482`, `472` unknown mode, `461` missing parameter, `467` key already set |
 
 Mode parameters: `+k <key>`, `+o <nick>` / `-o <nick>`, `+l <number>`.
-`-k` **also needs a parameter**, but its value isn't compared with the real key.
+For `-k` the key is **optional**, and its value isn't compared with the real key.
+Without it, the server adds the old key to the announcement, so clients always see
+`-k <key>`. If there is no key to remove, nothing happens.
 `-l`, `+i`, `-i`, `+t`, `-t` take none. At most 3 modes with a parameter per
 command. The whole mode string is checked first, so an unknown letter or a missing
 parameter changes nothing. `MODE <your own nick> ...` (user modes, which irssi
@@ -1201,9 +1208,10 @@ server is stopped with SIGINT: it must still be alive and exit cleanly.
 | Multiple clients (#26, PR #60) | 10 clients chatting at once; a client that stops reading during a 4.8 MB flood doesn't block the others; it disconnects with output queued without leaking |
 | Edge cases | Rare corners of registration, channels and messages |
 | Stress | 30 clients in 5 channels, 300 channels created and deleted |
+| Many clients | 5,000 clients at once (1,000 under valgrind), 1,000 in one channel (200 under valgrind): everyone gets every message exactly once, and everything is freed after they are all cut off |
 | Shutdown | Ctrl-C and SIGTERM with clients connected → exit 0, nothing leaked |
 
-There are **202 tests**. A skipped test counts as a failure, so nothing can be
+There are **207 tests**. A skipped test counts as a failure, so nothing can be
 missed silently.
 
 **Mutation checks** (done by hand when writing tests): break the server on
@@ -1218,6 +1226,7 @@ passes on broken code proves nothing.
 | `make test FULL=1` | Also prints every valgrind report |
 | `make test FAST=1` | Normal pass only (~2 min) |
 | `python3 tests/test_server.py Topic` | Only the matching tests |
+| `CLIENTS=10000 python3 tests/test_server.py --no-valgrind ManyClients` | The crowd test with more clients (~35 s) |
 
 Every server and valgrind log is saved in `tests/.logs/` (ignored by git).
 
@@ -1230,6 +1239,8 @@ to `main`. Each job gets a fresh Ubuntu machine:
 |---|---|
 | `build` | checkout → `make re` |
 | `test` | checkout → `make re` → install valgrind → `make test` |
+
+The `test` job is stopped after 15 minutes, so a test that hangs can't block the PR.
 
 If any step fails, the PR shows a red ❌. Click **Details** to see the
 output.
@@ -1583,6 +1594,15 @@ adds a client to it. `KICK`, `MODE` and restricted `TOPIC` / `INVITE` call
 
 No, it gets `475`. The invitation only passes `+i`. Carl needs
 `JOIN #t <key>`. The invitation is still there for the next try.
+</details>
+
+<details>
+<summary>In MODE #t -k+o bob, how does the server know that "bob" isn't the key?</summary>
+
+`handleMode()` reads the mode string twice. First it counts the parameters that are
+**required** (`+k`, `+l`, `+o`, `-o`). Here that's one, for `+o`. Only what is left
+over can belong to `-k`. Nothing is left, so `-k` uses the current key and `bob` goes
+to `+o`. In `MODE #t -k+o secret bob` one is left over, so `-k` gets `secret`.
 </details>
 
 <details>

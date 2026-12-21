@@ -1558,6 +1558,35 @@ class TestChannelMode(ChannelTestCase):
         c = self.register("moc3")
         self.join(c, "#mo3")
 
+    def test_remove_key_without_parameter(self):
+        """-k without the key removes it and tells the members"""
+        a, b = self.channel("#mo15", "moa15", "mob15")
+        self.send(a, "MODE #mo15 +k s3cret")
+        self.expect_msg(b, "MODE")
+        self.send(a, "MODE #mo15 -k")
+        self.assertEqual(self.expect_msg(b, "MODE")[1][:2], ["#mo15", "-k"])
+        c = self.register("moc15")
+        self.join(c, "#mo15")
+
+    def test_remove_key_that_is_not_set(self):
+        """-k on a channel without a key: no error, nothing announced"""
+        a, b = self.channel("#mo16", "moa16", "mob16")
+        self.send(a, "MODE #mo16 -k")
+        self.assert_no_reply(a)
+        self.assert_no_reply(b)
+
+    def test_remove_key_leaves_parameter_to_next_mode(self):
+        """-k+o <nick>: the nick goes to +o, not to -k"""
+        a, b = self.channel("#mo17", "moa17", "mob17")
+        self.send(a, "MODE #mo17 +k s3cret")
+        self.expect_msg(b, "MODE")
+        self.send(a, "MODE #mo17 -k+o mob17")
+        self.assertEqual(self.expect_msg(b, "MODE")[1][1], "-k+o")
+        self.send(b, "MODE #mo17")              # key gone
+        self.assertEqual(self.expect(b, "324")[2:], ["+"])
+        self.send(b, "MODE #mo17 +t")           # b is operator now
+        self.assertEqual(self.expect_msg(b, "MODE")[1], ["#mo17", "+t"])
+
     def test_key_only_shown_to_members(self):
         """324 shows the key to members only"""
         a, = self.channel("#mo4", "moa4")
