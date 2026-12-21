@@ -1712,11 +1712,20 @@ class TestInvite(ChannelTestCase):
         self.expect(b, "482")
 
     def test_member_invites_open_channel(self):
-        """any member may invite to a channel without +i"""
+        """non-operator INVITE on an open channel -> 482"""
         a, b = self.channel("#iv3", "iva3", "ivb3")
-        self.register("ivc3")
+        c = self.register("ivc3")
         self.send(b, "INVITE ivc3 #iv3")
-        self.expect(b, "341")
+        self.expect(b, "482")
+        self.assert_no_reply(c)
+
+    def test_operator_invites_open_channel(self):
+        """operator may invite to a channel without +i"""
+        a, = self.channel("#iv9", "iva9")
+        b = self.register("ivb9")
+        self.send(a, "INVITE ivb9 #iv9")
+        self.assertEqual(self.expect(a, "341"), ["iva9", "ivb9", "#iv9"])
+        self.assertEqual(self.expect_msg(b, "INVITE")[1], ["ivb9", "#iv9"])
 
     def test_invite_not_member(self):
         """INVITE to a channel you are not on -> 442"""

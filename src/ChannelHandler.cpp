@@ -953,7 +953,7 @@ bool ChannelHandler::handleInvite(Server &server, Client &client, const Command 
             return (false);
         }
 
-        if (channel->isInviteOnly() && !channel->isOperator(client))
+        if (!channel->isOperator(client))
         {
             server.sendToClient(client, Reply::numeric(serverName, client, "482", channel->getName(), "You're not channel operator"));
             return (false);
