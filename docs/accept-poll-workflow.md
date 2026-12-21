@@ -100,7 +100,7 @@ flowchart TD
   Q -->|"yes"| Z{"revents == 0?"}
   Z -->|"yes"| N["++i"]
   Z -->|"no"| LF{"fd == listen fd?"}
-  LF -->|"yes"| ACC["acceptClients()"] --> N
+  LF -->|"yes"| ACC["acceptClient()"] --> N
   LF -->|"no"| ER{"POLLERR or POLLNVAL?"}
   ER -->|"yes"| DC["disconnectClient(i), do not ++i"]
   ER -->|"no"| IN{"POLLIN?"}
@@ -117,7 +117,7 @@ flowchart TD
 
 | Flag in `revents` | On the listening fd | On a client fd |
 |---|---|---|
-| `POLLIN` | Connections are waiting. Call `accept()` until it returns -1. | Bytes arrived, or the client closed. Call `recv()` once. |
+| `POLLIN` | At least one connection is waiting. Call `accept()` once. | Bytes arrived, or the client closed. Call `recv()` once. |
 | `POLLHUP` | Not expected. | Connection gone. Checked **after** `POLLIN` so final data is still read. |
 | `POLLERR` / `POLLNVAL` | Not expected. | Socket error or invalid fd. Disconnect at once. |
 | `POLLOUT` | Not used yet. | Comes with the output-buffering issue: request it only while a client has data waiting to be sent. |
@@ -147,7 +147,6 @@ sequenceDiagram
   S->>K: fcntl(4, F_SETFL, O_NONBLOCK)
   S->>S: _clients[4] = new Client(4)
   S->>S: _pollFds.push_back({4, POLLIN})
-  S->>K: accept() → -1 (backlog empty), stop
   Note over S: back to poll()
   C->>K: "NICK alice\r\n"
   K-->>S: poll returns: fd 4 POLLIN
@@ -181,7 +180,7 @@ after erase:    [0] fd 3   [1] fd 4   [2] fd 6
 - **Right (stay on `i` after erase):** `i` stays 2, which now holds fd 6,
   so it is handled in the same pass.
 
-The opposite case is `push_back()` in `acceptClients()`: it can **reallocate**
+The opposite case is `push_back()` in `acceptClient()`: it can **reallocate**
 the vector, invalidating any `pollfd &` or iterator you were holding. An index
 survives both, so the loop never keeps a reference across a call. New clients
 are added at the end with `revents == 0`, so the current pass skips them.
@@ -227,7 +226,7 @@ sequenceDiagram
 | One `poll()` for everything | The listening fd and every client fd are in the same set. No second wait anywhere. |
 | I/O only after readiness | `accept()` and `recv()` are only called when `poll()` reported `POLLIN` for that fd. |
 | Every fd non-blocking | Exactly `fcntl(fd, F_SETFL, O_NONBLOCK)` on the listening fd and each accepted fd. No other flags. |
-| `errno` never drives I/O | The accept loop stops on a -1 return. `recv()` errors disconnect. `errno` is only read for messages and `poll()`'s `EINTR`. |
+| `errno` never drives I/O | `accept()` returning -1 just goes back to the loop. `recv()` errors disconnect. `errno` is only read for messages and `poll()`'s `EINTR`. |
 | Server owns every fd | Each fd is closed exactly once: in `disconnectClient()` or the destructor. `Server` and `Client` can't be copied. |
 | No leaks on any exit | Errors, client disconnects and Ctrl-C all end with valgrind showing 3 std fds and no heap in use. |
 
@@ -241,7 +240,7 @@ sequenceDiagram
 | `initListeningSocket()` | The five socket calls, then puts the listening fd at `_pollFds[0]`. |
 | `failListeningSocket()` | Saves `strerror(errno)`, closes the fd, throws. |
 | `run()` | The loop: `poll`, then walk the set by index and dispatch on `revents`. |
-| `acceptClients()` | `accept` until -1; for each: non-blocking, `new Client`, add `pollfd`. |
+| `acceptClient()` | One `accept()`: set non-blocking, `new Client`, add `pollfd`. |
 | `readFromClient()` | One `recv()`. 0 or -1 → disconnect, return false; otherwise print, return true. |
 | `disconnectClient()` | Delete Client, erase from map, close fd, erase `pollfd`. |
 | `~Server()` | Close and delete all remaining clients, then close the listening fd. |
@@ -299,11 +298,11 @@ peer closed the connection.
 </details>
 
 <details>
-<summary>Why loop accept() until it returns -1, instead of calling it once?</summary>
+<summary>Several clients connect at once. Why is one accept() per poll() enough?</summary>
 
-Several clients can connect between two `poll()` calls, so one `POLLIN` on the
-listening fd can mean many waiting connections. Because the fd is non-blocking,
-`accept()` returns -1 when the queue is empty instead of freezing.
+The others stay in the kernel's queue. The next `poll()` reports `POLLIN` on the
+listening fd again at once, so each turn of the loop accepts one more client.
+This way every `accept()` comes right after a `poll()` that said it was ready.
 </details>
 
 <details>
