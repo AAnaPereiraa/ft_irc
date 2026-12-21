@@ -183,7 +183,7 @@ void Server::run()
 			throw std::runtime_error(std::string("poll: ") + std::strerror(errno));
 		}
 
-		// Walk by index: acceptClients() may push_back (reallocating the
+		// Walk by index: acceptClient() may push_back (reallocating the
 		// vector) and disconnectClient() erases the current entry, which
 		// shifts the next one into slot i -- so we only ++i when nothing
 		// was removed. New clients land at the end with revents == 0.
@@ -205,7 +205,7 @@ void Server::run()
 				if (revents & (POLLERR | POLLHUP | POLLNVAL))
 					throw std::runtime_error("poll: error on listening socket");
 				if (revents & POLLIN)
-					acceptClients();
+					acceptClient();
 				++i;
 				continue;
 			}
@@ -250,67 +250,64 @@ void Server::run()
 // Clients
 // ---------------------------------------------------------------------------
 
-// Called when the listening socket is readable. Accept every pending
-// connection: the socket is non-blocking, so accept() returns -1 once
-// the backlog is empty. Only the return value is checked, never errno.
-void Server::acceptClients()
+// Called when the listening socket is readable. Accept one connection per
+// poll(): if more are waiting, the next poll() reports POLLIN again at once,
+// so no client is lost. Only the return value is checked, never errno.
+void Server::acceptClient()
 {
-	while (true)
+	struct sockaddr_in addr;
+	socklen_t addrLen = sizeof(addr);
+
+	int fd = accept(_listenFd, reinterpret_cast<struct sockaddr *>(&addr), &addrLen);
+	if (fd == -1)
+		return;
+
+	if (fcntl(fd, F_SETFL, O_NONBLOCK) == -1)
 	{
-		struct sockaddr_in addr;
-		socklen_t addrLen = sizeof(addr);
-
-		int fd = accept(_listenFd, reinterpret_cast<struct sockaddr *>(&addr), &addrLen);
-		if (fd == -1)
-			return;
-
-		if (fcntl(fd, F_SETFL, O_NONBLOCK) == -1)
-		{
-			std::cerr << "fcntl: " << std::strerror(errno) << std::endl;
-			close(fd);
-			continue;
-		}
-
-		// Convert the accepted IPv4 address to text. inet_ntoa uses a static buffer,
-		// so the address must be copied before another inet_ntoa call.
-		const char *peerAddress = inet_ntoa(addr.sin_addr);
-		// If conversion fails, report it and close the accepted socket.
-		if (peerAddress == NULL)
-		{
-			std::cerr << "inet_ntoa: could not convert client address" << std::endl;
-			close(fd);
-			continue;
-		}
-
-		pollfd entry;
-		entry.fd = fd;
-		entry.events = POLLIN;
-		entry.revents = 0;
-
-		// new, map insertion and push_back can all throw std::bad_alloc.
-		// If any of them does, undo what was done so the fd is not leaked
-		// and the map and poll set stay consistent with each other.
-		Client *client = NULL;
-		try
-		{
-			// Previously passed only fd; Client now copies the peer IP during construction.
-			client = new Client(fd, peerAddress);
-			_clients[fd] = client;
-			_pollFds.push_back(entry);
-		}
-		catch (const std::exception &e)
-		{
-			_clients.erase(fd);
-			delete client;		// delete NULL is a no-op
-			close(fd);
-			std::cerr << "accept: dropped client: " << e.what() << std::endl;
-			return;	// out of memory: retry on the next POLLIN, don't spin here
-		}
-
-		// Previously called inet_ntoa again; log the IP already stored in Client.
-		std::cout << "Client connected: fd " << fd
-				  << " from " << client->getHostname() << std::endl;
+		std::cerr << "fcntl: " << std::strerror(errno) << std::endl;
+		close(fd);
+		return;
 	}
+
+	// Convert the accepted IPv4 address to text. inet_ntoa uses a static buffer,
+	// so the address must be copied before another inet_ntoa call.
+	const char *peerAddress = inet_ntoa(addr.sin_addr);
+	// If conversion fails, report it and close the accepted socket.
+	if (peerAddress == NULL)
+	{
+		std::cerr << "inet_ntoa: could not convert client address" << std::endl;
+		close(fd);
+		return;
+	}
+
+	pollfd entry;
+	entry.fd = fd;
+	entry.events = POLLIN;
+	entry.revents = 0;
+
+	// new, map insertion and push_back can all throw std::bad_alloc.
+	// If any of them does, undo what was done so the fd is not leaked
+	// and the map and poll set stay consistent with each other.
+	Client *client = NULL;
+	try
+	{
+		// Previously passed only fd; Client now copies the peer IP during construction.
+		client = new Client(fd, peerAddress);
+		_clients[fd] = client;
+		_pollFds.push_back(entry);
+	}
+	catch (const std::exception &e)
+	{
+		_clients.erase(fd);
+		delete client;		// delete NULL is a no-op
+		close(fd);
+		std::cerr << "accept: dropped client: " << e.what() << std::endl;
+		return;
+	}
+
+	// Previously called inet_ntoa again; log the IP already stored in Client.
+	std::cout << "Client connected: fd " << fd
+			  << " from " << client->getHostname() << std::endl;
 }
 
 // Called only after poll() reported POLLIN for this client.
