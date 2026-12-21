@@ -694,6 +694,7 @@ bool ChannelHandler::handleMode(Server &server, Client &client, const Command &c
     char sign = 0;
     bool hasModeLetter = false;
     std::size_t requiredParams = 0;
+    std::size_t optionalKeyModes = 0;
 
     for (std::string::size_type i = 0; i < modeSpec.size(); ++i)
     {
@@ -719,8 +720,10 @@ bool ChannelHandler::handleMode(Server &server, Client &client, const Command &c
 
         hasModeLetter = true;
 
-        if (mode == 'k' || mode == 'o' || (mode == 'l' && sign == '+'))
+        if (mode == 'o' || ((mode == 'k' || mode == 'l') && sign == '+'))
             ++requiredParams;
+        else if (mode == 'k' && sign == '-')
+            ++optionalKeyModes;
     }
 
     if (!hasModeLetter)
@@ -741,6 +744,17 @@ bool ChannelHandler::handleMode(Server &server, Client &client, const Command &c
         return (false);
     }
 
+    std::size_t optionalKeyParams = params.size() - 2 - requiredParams;
+    if (optionalKeyParams > optionalKeyModes)
+        optionalKeyParams = optionalKeyModes;
+
+    if (requiredParams + optionalKeyParams > 3)
+    {
+        server.sendToClient(client, Reply::numeric(
+            serverName, client, "461", "MODE", "Too many mode parameters"));
+        return (false);
+    }
+
     std::string changedModes;
     std::string changedParams;
     char lastOutputSign = 0;
@@ -757,16 +771,23 @@ bool ChannelHandler::handleMode(Server &server, Client &client, const Command &c
             continue;
         }
 
-        const bool takesParameter = mode == 'k' || mode == 'o' || (mode == 'l' && sign == '+');
+        const bool optionalKey = mode == 'k' && sign == '-';
+        const bool takesParameter = mode == 'o' || ((mode == 'k' || mode == 'l') && sign == '+') || (optionalKey && optionalKeyParams > 0);
         std::string argument;
 
         if (takesParameter)
+        {
             argument = params[paramIndex++];
+            if (optionalKey)
+                --optionalKeyParams;
+        }
+        else if (optionalKey)
+            argument = channel->getKey();
 
         if (mode == 'k')
         {
             const std::size_t maxKeyLength = 23;
-            bool validKey = !argument.empty() && (sign != '+' || argument.size() <= maxKeyLength);
+            bool validKey = (!argument.empty() || (optionalKey && !takesParameter)) && (sign != '+' || argument.size() <= maxKeyLength);
 
             for (std::string::size_type j = 0; validKey && j < argument.size(); ++j)
             {
@@ -838,7 +859,7 @@ bool ChannelHandler::handleMode(Server &server, Client &client, const Command &c
 
         nextModes += mode;
 
-        if (takesParameter)
+        if (takesParameter || optionalKey)
             nextParams += " " + argument;
 
         const std::string line = clientPrefix(client) + " MODE " + channel->getName() + " " + nextModes + nextParams;
