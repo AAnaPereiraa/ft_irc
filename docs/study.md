@@ -10,8 +10,8 @@ section 18 out loud.
 > Diagrams are Mermaid. They render on GitHub, and in VS Code with the
 > Markdown preview (`Ctrl+Shift+V`) or a Mermaid preview extension.
 >
-> **Last updated:** Dec 21, 2026, to match `main` after PR #85 (`MODE -k` works
-> without the key).
+> **Last updated:** Dec 21, 2026, to match `main` after PR #87 (only operators
+> can `INVITE`).
 
 There is also an [interactive study page](https://claude.ai/artifact/8avPGiciZQNtPE3sZx4Wxj),
 but it's **out of date**. Trust this guide where they differ.
@@ -188,7 +188,7 @@ created `#t`). `carl` is outside the channel.
 |---|---|---|
 | `KICK #t carl :bye` | `482 You're not channel operator` | everyone in `#t` sees the KICK, carl too |
 | `MODE #t +i` | `482` | carl's `JOIN #t` now gets `473` |
-| `INVITE carl #t` | with `+i`: `482`. **Without `+i`: allowed** (see D) | `341`; carl gets the INVITE and can join |
+| `INVITE carl #t` | `482`, with or without `+i`; carl gets nothing | `341`; carl gets the INVITE and can join, even with `+i` |
 | `MODE #t +t` | `482` | bob's `TOPIC #t :x` now gets `482` |
 | `TOPIC #t :new` | allowed **without** `+t`, `482` with it | everyone sees the new topic |
 | `MODE #t +k secret` | `482` | `JOIN #t` gets `475`; `JOIN #t secret` works |
@@ -222,7 +222,8 @@ fixed.
 | Limit | What to say or do |
 |---|---|
 | `MODE #t -k wrong` also removes the key | "Only operators can do it, and they can see the key anyway with `MODE #t`." |
-| A regular member can `INVITE` when the channel isn't `+i` | "RFC 2812 3.2.7 only limits INVITE to operators on invite-only channels." The subject lists INVITE as an operator command, so expect the question. |
+| `INVITE` is stricter than the RFC | "RFC 2812 only requires an operator on `+i` channels, but the subject lists INVITE as an operator command, so we always require one." |
+| Anyone can `INVITE` to a channel that doesn't exist yet | "It has no operators to ask. It only sends a message; whoever joins first creates the channel." |
 | `MODE #t i` (no sign) gets `461` | Always type `+` or `-`. |
 | Usernames over 10 characters get `400`, so registration doesn't finish | Use a short username in `nc` and in HexChat. |
 | Nicknames over 9 characters get `432` | RFC 2812 1.2.1: maximum 9 characters. |
@@ -265,7 +266,7 @@ already checks that for every command in the table.
 | Try yourself | Where to look |
 |---|---|
 | Change the welcome message | `Reply::welcome()` |
-| Only operators may `INVITE`, always | the `isInviteOnly()` condition in `ChannelHandler::handleInvite()` |
+| Any member may `INVITE` when the channel isn't `+i` (the RFC rule) | the `isOperator()` check in `ChannelHandler::handleInvite()` |
 | New channels start with `+t` | the `Channel` constructor |
 | `MODE #t i` without a sign means `+i` | `handleMode()`: the starting value of `sign`, set in two places |
 | Print each client's nick when it disconnects | `Server::disconnectClient()`, **before** the `delete` |
@@ -1033,7 +1034,7 @@ operator (`@`). When the last member leaves, the channel is deleted.
 | `PRIVMSG <nick or #chan> :text` | sends to one user, or to every other member | `401` no such nick, `403`, `404` not a member, `411`, `412` |
 | `NOTICE` | like `PRIVMSG`, but **never** gets an error reply (RFC 2812 3.3.2) | none |
 | `TOPIC #a` / `TOPIC #a :new` | show (`331`/`332`) or change it; with `+t` only operators may change | `442`, `482` not operator |
-| `INVITE nick #a` | invites (`341` to the inviter, `INVITE` to the target); on a `+i` channel only operators may invite | `401`, `442`, `443` already on channel, `482` |
+| `INVITE nick #a` | invites (`341` to the inviter, `INVITE` to the target); only operators may invite, with or without `+i` | `401`, `442`, `443` already on channel, `482` |
 | `KICK #a nick [:reason]` | operator removes a member; `KICK` sent to all members | `441` target not on channel, `442`, `482` |
 | `MODE #a` | shows the modes (`324`); key and limit values only to members | `403` |
 | `MODE #a +i-t+k+o+l ...` | changes modes; the change is sent to all members | `482`, `472` unknown mode, `461` missing parameter, `467` key already set |
@@ -1211,7 +1212,7 @@ server is stopped with SIGINT: it must still be alive and exit cleanly.
 | Many clients | 5,000 clients at once (1,000 under valgrind), 1,000 in one channel (200 under valgrind): everyone gets every message exactly once, and everything is freed after they are all cut off |
 | Shutdown | Ctrl-C and SIGTERM with clients connected → exit 0, nothing leaked |
 
-There are **207 tests**. A skipped test counts as a failure, so nothing can be
+There are **208 tests**. A skipped test counts as a failure, so nothing can be
 missed silently.
 
 **Mutation checks** (done by hand when writing tests): break the server on
@@ -1585,7 +1586,7 @@ only `send()` after `POLLOUT`. `closeAfterFlush()` waits for that, then closes.
 <summary>How does the server know that Ana is an operator?</summary>
 
 `Channel` keeps a `std::set<Client *> _operators`. Creating the channel or `+o`
-adds a client to it. `KICK`, `MODE` and restricted `TOPIC` / `INVITE` call
+adds a client to it. `KICK`, `INVITE`, `MODE` changes and `TOPIC` with `+t` call
 `isOperator()` and answer `482` if the client isn't in the set.
 </details>
 
