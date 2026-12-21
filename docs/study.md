@@ -10,8 +10,8 @@ section 18 out loud.
 > Diagrams are Mermaid. They render on GitHub, and in VS Code with the
 > Markdown preview (`Ctrl+Shift+V`) or a Mermaid preview extension.
 >
-> **Last updated:** Dec 21, 2026, to match `main` after PR #84. samalves's branch
-> `fix/mode-key-optional` isn't merged yet; section D says what it changes.
+> **Last updated:** Dec 21, 2026, to match `main` after PR #85 (`MODE -k` works
+> without the key).
 
 There is also an [interactive study page](https://claude.ai/artifact/8avPGiciZQNtPE3sZx4Wxj),
 but it's **out of date**. Trust this guide where they differ.
@@ -192,7 +192,7 @@ created `#t`). `carl` is outside the channel.
 | `MODE #t +t` | `482` | bob's `TOPIC #t :x` now gets `482` |
 | `TOPIC #t :new` | allowed **without** `+t`, `482` with it | everyone sees the new topic |
 | `MODE #t +k secret` | `482` | `JOIN #t` gets `475`; `JOIN #t secret` works |
-| `MODE #t -k secret` | `482` | key removed. Always type the key (see D) |
+| `MODE #t -k` | `482` | key removed; members see `MODE #t -k secret`. `MODE #t -k secret` works too |
 | `MODE #t +l 2` | `482` | the third client gets `471` |
 | `MODE #t -l` | `482` | limit removed |
 | `MODE #t +o bob` | `482` | bob is an operator too |
@@ -221,7 +221,6 @@ fixed.
 
 | Limit | What to say or do |
 |---|---|
-| `MODE #t -k` without a parameter gets `461` | Type `MODE #t -k secret`: that works before and after the fix. Branch `fix/mode-key-optional` makes the parameter optional; delete this row once it's merged. |
 | `MODE #t -k wrong` also removes the key | "Only operators can do it, and they can see the key anyway with `MODE #t`." |
 | A regular member can `INVITE` when the channel isn't `+i` | "RFC 2812 3.2.7 only limits INVITE to operators on invite-only channels." The subject lists INVITE as an operator command, so expect the question. |
 | `MODE #t i` (no sign) gets `461` | Always type `+` or `-`. |
@@ -1040,8 +1039,9 @@ operator (`@`). When the last member leaves, the channel is deleted.
 | `MODE #a +i-t+k+o+l ...` | changes modes; the change is sent to all members | `482`, `472` unknown mode, `461` missing parameter, `467` key already set |
 
 Mode parameters: `+k <key>`, `+o <nick>` / `-o <nick>`, `+l <number>`.
-`-k` **also needs a parameter** (until `fix/mode-key-optional` is merged), but its
-value isn't compared with the real key.
+For `-k` the key is **optional**, and its value isn't compared with the real key.
+Without it, the server adds the old key to the announcement, so clients always see
+`-k <key>`. If there is no key to remove, nothing happens.
 `-l`, `+i`, `-i`, `+t`, `-t` take none. At most 3 modes with a parameter per
 command. The whole mode string is checked first, so an unknown letter or a missing
 parameter changes nothing. `MODE <your own nick> ...` (user modes, which irssi
@@ -1211,7 +1211,7 @@ server is stopped with SIGINT: it must still be alive and exit cleanly.
 | Many clients | 5,000 clients at once (1,000 under valgrind), 1,000 in one channel (200 under valgrind): everyone gets every message exactly once, and everything is freed after they are all cut off |
 | Shutdown | Ctrl-C and SIGTERM with clients connected → exit 0, nothing leaked |
 
-There are **204 tests**. A skipped test counts as a failure, so nothing can be
+There are **207 tests**. A skipped test counts as a failure, so nothing can be
 missed silently.
 
 **Mutation checks** (done by hand when writing tests): break the server on
@@ -1594,6 +1594,15 @@ adds a client to it. `KICK`, `MODE` and restricted `TOPIC` / `INVITE` call
 
 No, it gets `475`. The invitation only passes `+i`. Carl needs
 `JOIN #t <key>`. The invitation is still there for the next try.
+</details>
+
+<details>
+<summary>In MODE #t -k+o bob, how does the server know that "bob" isn't the key?</summary>
+
+`handleMode()` reads the mode string twice. First it counts the parameters that are
+**required** (`+k`, `+l`, `+o`, `-o`). Here that's one, for `+o`. Only what is left
+over can belong to `-k`. Nothing is left, so `-k` uses the current key and `bob` goes
+to `+o`. In `MODE #t -k+o secret bob` one is left over, so `-k` gets `secret`.
 </details>
 
 <details>
